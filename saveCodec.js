@@ -2,7 +2,8 @@ import {
   buildEditableMovePool,
   buildPokemonBlueprint,
   estimateLevelFromExperience,
-  getMaxMovePp
+  getMaxMovePp,
+  resolveEffectiveSpecies
 } from './pokemonLogic.js';
 
 const NAME_OFFSET = 0x000;
@@ -949,7 +950,7 @@ function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, 
     throw new Error(`Unknown species id ${speciesId}.`);
   }
 
-  const blueprint = buildPokemonBlueprint(mon, state.metadata, coreData, 5);
+  const blueprint = buildPokemonBlueprint(mon, state.metadata, coreData, 5, heldItemId);
   const donorBytes = state.partySlots[slotIndex]?.present
     ? state.partySlots[slotIndex].rawBytes
     : findPartyDonorBytes(state);
@@ -1012,7 +1013,7 @@ function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldIte
     throw new Error(`Unknown species id ${speciesId}.`);
   }
 
-  const blueprint = buildPokemonBlueprint(mon, state.metadata, coreData, 5);
+  const blueprint = buildPokemonBlueprint(mon, state.metadata, coreData, 5, heldItemId);
   const existingSlot = state.boxes[boxNumber - 1]?.slots?.[slotIndex];
   const donorBytes = existingSlot?.present ? existingSlot.rawBytes : findBoxDonorBytes(state, slotIndex);
   const donorLanguage = donorBytes[POKEMON_LANGUAGE_OFFSET];
@@ -1073,7 +1074,7 @@ function buildEditableMovePoolForSlot(slot, state, coreData) {
     return [];
   }
 
-  return buildEditableMovePool(mon, state.metadata, coreData);
+  return buildEditableMovePool(mon, state.metadata, coreData, slot.heldItemId);
 }
 
 // Normalizes the edited move list into four-or-fewer stored move ids.
@@ -1090,7 +1091,8 @@ function validateEditedMoveIds(slot, moveIds, state, coreData) {
     throw new Error('Only existing Pokemon can have their moves edited.');
   }
 
-  const mon = coreData.species?.[slot.speciesId];
+  const mon = resolveEffectiveSpecies(slot.speciesId, slot.heldItemId, coreData)
+    || coreData.species?.[slot.speciesId];
   if (!mon) {
     throw new Error(`Unknown species id ${slot.speciesId}.`);
   }

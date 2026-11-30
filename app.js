@@ -9,7 +9,9 @@ import {
 import {
   buildEditableMovePool,
   buildPokemonBlueprint,
-  resolveAbilityPool
+  resolveAbilityPool,
+  resolveEffectiveSpecies,
+  resolveEffectiveSpeciesId
 } from './pokemonLogic.js';
 import {
   applyBoxAbilityChange,
@@ -421,6 +423,62 @@ function getItemName(itemId) {
     : 'Empty';
 }
 
+// Resolves the battle-visible species id after held-item form changes are applied.
+function getEffectiveSpeciesId(speciesId, heldItemId = 0) {
+  if (!speciesId || !coreData) {
+    return 0;
+  }
+
+  return resolveEffectiveSpeciesId(speciesId, heldItemId, coreData) || speciesId;
+}
+
+// Returns the effective species record used for sprites, abilities, and move pools.
+function getEffectiveSpecies(speciesId, heldItemId = 0) {
+  return resolveEffectiveSpecies(speciesId, heldItemId, coreData)
+    || coreData?.species?.[speciesId]
+    || null;
+}
+
+// Formats the effective held-item form label instead of the raw stored species when needed.
+function getEffectiveSpeciesName(speciesId, heldItemId = 0) {
+  return getSpeciesName(getEffectiveSpeciesId(speciesId, heldItemId));
+}
+
+// Reads the held item currently typed in the editor, falling back to the slot's saved item while typing.
+function resolvePokemonEditorHeldItem(slot = getSelectedSlot()) {
+  const inputValue = elements.pokemonItemNameInput.value.trim();
+  if (!inputValue) {
+    const heldItemId = slot?.present ? slot.heldItemId : 0;
+    return {
+      inputValue,
+      itemId: heldItemId,
+      item: heldItemId ? coreData?.items?.[heldItemId] || null : null,
+      valid: true,
+      source: slot?.present && heldItemId ? 'slot' : 'none'
+    };
+  }
+
+  const item = lookupItemByName(coreData, inputValue);
+  if (item) {
+    return {
+      inputValue,
+      itemId: item.ID,
+      item,
+      valid: true,
+      source: 'input'
+    };
+  }
+
+  const fallbackItemId = slot?.present ? slot.heldItemId : 0;
+  return {
+    inputValue,
+    itemId: fallbackItemId,
+    item: fallbackItemId ? coreData?.items?.[fallbackItemId] || null : null,
+    valid: false,
+    source: slot?.present && fallbackItemId ? 'slot-fallback' : 'invalid'
+  };
+}
+
 // Returns the existing repository sprite path for one species or item.
 function getSpeciesSpritePath(speciesId, shiny = false) {
   const folder = shiny ? 'species/front shiny' : 'species/front';
@@ -456,11 +514,12 @@ function createPokemonSprite(slot, className = 'slot-sprite') {
     return null;
   }
 
-  const regularPath = getSpeciesSpritePath(slot.speciesId);
-  const shinyPath = getSpeciesSpritePath(slot.speciesId, true);
+  const effectiveSpeciesId = getEffectiveSpeciesId(slot.speciesId, slot.heldItemId);
+  const regularPath = getSpeciesSpritePath(effectiveSpeciesId);
+  const shinyPath = getSpeciesSpritePath(effectiveSpeciesId, true);
   return createSpriteImage(
     slot.shiny ? shinyPath : regularPath,
-    `${getSpeciesName(slot.speciesId)}${slot.shiny ? ' shiny' : ''} sprite`,
+    `${getEffectiveSpeciesName(slot.speciesId, slot.heldItemId)}${slot.shiny ? ' shiny' : ''} sprite`,
     className,
     slot.shiny ? regularPath : null
   );
@@ -521,7 +580,7 @@ function formatAbilityOptionLabel(ability) {
 }
 
 // Resolves the randomized ability pool for one visible slot using the active save rules.
-function getSlotAbilityPool(slot) {
+function getSlotAbilityPool(slot, heldItemId = slot?.heldItemId ?? 0) {
   if (!workingSave || !slot?.present) {
     return [];
   }
@@ -531,7 +590,7 @@ function getSlotAbilityPool(slot) {
     return [];
   }
 
-  return resolveAbilityPool(mon, workingSave.metadata, coreData);
+  return resolveAbilityPool(mon, workingSave.metadata, coreData, heldItemId);
 }
 
 // Finds the best matching ability option for one slot key, falling back to the first option.
@@ -556,6 +615,8 @@ function getAbilityEditorContext() {
     return { slot, mon: null, abilityPool: [], source: 'none' };
   }
 
+  const heldItemId = resolvePokemonEditorHeldItem(slot).itemId;
+
   const typedSpeciesName = elements.speciesNameInput.value.trim();
   if (typedSpeciesName) {
     const typedMon = lookupSpeciesByName(coreData, typedSpeciesName);
@@ -565,8 +626,8 @@ function getAbilityEditorContext() {
 
     return {
       slot,
-      mon: typedMon,
-      abilityPool: resolveAbilityPool(typedMon, workingSave.metadata, coreData),
+      mon: getEffectiveSpecies(typedMon.ID, heldItemId) || typedMon,
+      abilityPool: resolveAbilityPool(typedMon, workingSave.metadata, coreData, heldItemId),
       source: 'replacement'
     };
   }
@@ -578,8 +639,8 @@ function getAbilityEditorContext() {
   const mon = coreData.species?.[slot.speciesId] || null;
   return {
     slot,
-    mon,
-    abilityPool: mon ? resolveAbilityPool(mon, workingSave.metadata, coreData) : [],
+    mon: mon ? (getEffectiveSpecies(mon.ID, heldItemId) || mon) : null,
+    abilityPool: mon ? resolveAbilityPool(mon, workingSave.metadata, coreData, heldItemId) : [],
     source: mon ? 'current' : 'invalid'
   };
 }
@@ -983,7 +1044,8 @@ function buildSelectedSlotMovePool() {
     return [];
   }
 
-  return buildEditableMovePool(mon, workingSave.metadata, coreData).map(move => ({
+  const heldItemId = resolvePokemonEditorHeldItem(slot).itemId;
+  return buildEditableMovePool(mon, workingSave.metadata, coreData, heldItemId).map(move => ({
     ...move,
     normalizedLabel: normalizeMoveLookupKey(move.name)
   }));
@@ -1435,7 +1497,7 @@ function buildPokemonSlotContent(slot, emptyMessage) {
   const name = document.createElement('span');
   name.className = 'slot-name';
   name.textContent = slot.present
-    ? `${getSpeciesName(slot.speciesId)}${slot.shiny ? ' [Shiny]' : ''}`
+    ? `${getEffectiveSpeciesName(slot.speciesId, slot.heldItemId)}${slot.shiny ? ' [Shiny]' : ''}`
     : 'Empty';
 
   const subtext = document.createElement('span');
@@ -1634,7 +1696,7 @@ function renderCurrentSlotDetail() {
   elements.currentSlotDetail.className = 'detail-body';
   const lines = [
     createDetailLine('Target', formatTargetLabel(selectedTarget)),
-    createDetailLine('Species', slot.present ? getSpeciesName(slot.speciesId) : 'Empty'),
+    createDetailLine('Species', slot.present ? getEffectiveSpeciesName(slot.speciesId, slot.heldItemId) : 'Empty'),
     createDetailLine('Trainer', slot.present ? `${slot.trainerName || '-'} / ${slot.trainerId}` : '-'),
     createDetailLine('Level', slot.present ? String(slot.level) : '-'),
     createDetailLine('Held Item', slot.present && slot.heldItemId ? getItemName(slot.heldItemId) : 'None'),
@@ -1656,7 +1718,7 @@ function renderCurrentSlotDetail() {
   const identityCopy = document.createElement('div');
   identityCopy.className = 'detail-identity-copy';
   identityCopy.textContent = slot.present
-    ? `${getSpeciesName(slot.speciesId)}${slot.shiny ? ' [Shiny]' : ''}`
+    ? `${getEffectiveSpeciesName(slot.speciesId, slot.heldItemId)}${slot.shiny ? ' [Shiny]' : ''}`
     : 'Empty slot';
   identity.appendChild(identityCopy);
 
@@ -1726,12 +1788,14 @@ function renderReplacementPreview() {
   }
 
   elements.replacementPreview.className = 'detail-body';
-  const blueprint = buildPokemonBlueprint(mon, workingSave.metadata, coreData, 5);
+  const heldItemSelection = resolvePokemonEditorHeldItem(getSelectedSlot());
+  const blueprint = buildPokemonBlueprint(mon, workingSave.metadata, coreData, 5, heldItemSelection.itemId);
+  const effectiveMon = blueprint.mon;
   const selectedAbility = findAbilityOption(blueprint.abilityPool, resolveSelectedAbilitySlotKey());
   const abilityNames = blueprint.abilityPool.length
     ? blueprint.abilityPool.map(formatAbilityOptionLabel).join(', ')
     : 'None';
-  const heldItemInputValue = elements.pokemonItemNameInput.value.trim();
+  const heldItemInputValue = heldItemSelection.inputValue;
   const heldItem = heldItemInputValue ? lookupItemByName(coreData, heldItemInputValue) : null;
   const heldItemLabel = heldItemInputValue
     ? (heldItem ? `${getItemName(heldItem.ID)} (#${heldItem.ID})` : 'Invalid item name')
@@ -1743,7 +1807,7 @@ function renderReplacementPreview() {
     : 'None';
 
   const lines = [
-    createDetailLine('Species', `${getSpeciesName(mon.ID)} (#${mon.dexID})`),
+    createDetailLine('Species', `${getSpeciesName(effectiveMon.ID)} (#${effectiveMon.dexID})`),
     createDetailLine('Level', String(blueprint.level)),
     createDetailLine('Experience', String(blueprint.exp)),
     createDetailLine('Shiny', shinyLabel),
@@ -1758,14 +1822,14 @@ function renderReplacementPreview() {
   const identity = document.createElement('div');
   identity.className = 'detail-identity';
   identity.appendChild(createSpriteImage(
-    getSpeciesSpritePath(mon.ID, elements.shinyInput.checked),
-    `${getSpeciesName(mon.ID)} preview sprite`,
+    getSpeciesSpritePath(effectiveMon.ID, elements.shinyInput.checked),
+    `${getSpeciesName(effectiveMon.ID)} preview sprite`,
     'detail-sprite',
-    getSpeciesSpritePath(mon.ID)
+    getSpeciesSpritePath(effectiveMon.ID)
   ));
   const identityCopy = document.createElement('div');
   identityCopy.className = 'detail-identity-copy';
-  identityCopy.textContent = `${getSpeciesName(mon.ID)}${elements.shinyInput.checked ? ' [Shiny]' : ''}`;
+  identityCopy.textContent = `${getSpeciesName(effectiveMon.ID)}${elements.shinyInput.checked ? ' [Shiny]' : ''}`;
   identity.appendChild(identityCopy);
 
   elements.replacementPreview.replaceChildren(identity, ...lines);
@@ -1838,7 +1902,7 @@ function renderReplacementMovePreview() {
 
   elements.replacementMovePreview.className = 'detail-body';
   const lines = [
-    createDetailLine('Species', getSpeciesName(slot.speciesId)),
+    createDetailLine('Species', getEffectiveSpeciesName(slot.speciesId, resolvePokemonEditorHeldItem(slot).itemId)),
     createDetailLine('Level', String(slot.level)),
     createDetailLine('Edited Moves', selection.enteredMoveIds.length ? formatMoveNames(selection.enteredMoveIds) : 'None'),
     createDetailLine('Available Move Pool', `${selection.movePool.length} moves`)
@@ -1941,7 +2005,9 @@ function syncControls() {
     : 'Import Favorites';
   elements.importFavoritesButton.disabled = !workingSave;
   elements.selectedTargetLabel.textContent = workingSave ? formatTargetLabel(selectedTarget) : 'No slot selected';
-  elements.selectedCurrentPokemon.textContent = selectedSlot?.present ? getSpeciesName(selectedSlot.speciesId) : (workingSave ? 'Empty' : '-');
+  elements.selectedCurrentPokemon.textContent = selectedSlot?.present
+    ? getEffectiveSpeciesName(selectedSlot.speciesId, selectedSlot.heldItemId)
+    : (workingSave ? 'Empty' : '-');
   elements.selectedItemTargetLabel.textContent = workingSave ? formatItemTargetLabel(selectedItemSlotIndex) : 'No item slot selected';
   elements.selectedCurrentItem.textContent = selectedItemSlot?.present ? getItemName(selectedItemSlot.itemId) : (workingSave ? 'Empty' : '-');
 }
@@ -2015,7 +2081,7 @@ function handleDeletePokemon() {
   }
 
   const target = { ...selectedTarget };
-  const speciesName = getSpeciesName(slot.speciesId);
+  const speciesName = getEffectiveSpeciesName(slot.speciesId, slot.heldItemId);
 
   try {
     const snapshot = target.kind === 'party'
@@ -2122,7 +2188,7 @@ function handleApplyChanges() {
       renderAll();
       persistWorkingSave();
       setStatus(
-        `Applied ${getSpeciesName(mon.ID)}${heldItem ? ` holding ${getItemName(heldItem.ID)}` : ''} to ${formatTargetLabel(selectedTarget)}.`,
+        `Applied ${getEffectiveSpeciesName(mon.ID, heldItemId)}${heldItem ? ` holding ${getItemName(heldItem.ID)}` : ''} to ${formatTargetLabel(selectedTarget)}.`,
         'success'
       );
       return;

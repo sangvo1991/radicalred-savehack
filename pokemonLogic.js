@@ -2,6 +2,166 @@ import { DEFAULT_GROWTH_RATE_ID, GROWTH_RATE_BY_DEX_ID } from './growthRates.js'
 
 const hardcoreStateCache = new WeakMap();
 const preEvolutionLookupCache = new WeakMap();
+const heldItemFormStateCache = new WeakMap();
+
+const ITEM_FORM_FAMILY_SPECS = [
+  {
+    defaultSpeciesKey: 'Arceus',
+    itemToSpeciesKey: {
+      'Fist Plate': 'Arceus-Fighting',
+      'Sky Plate': 'Arceus-Flying',
+      'Toxic Plate': 'Arceus-Poison',
+      'Earth Plate': 'Arceus-Ground',
+      'Stone Plate': 'Arceus-Rock',
+      'Insect Plate': 'Arceus-Bug',
+      'Spooky Plate': 'Arceus-Ghost',
+      'Iron Plate': 'Arceus-Steel',
+      'Flame Plate': 'Arceus-Fire',
+      'Splash Plate': 'Arceus-Water',
+      'Meadow Plate': 'Arceus-Grass',
+      'Zap Plate': 'Arceus-Electric',
+      'Mind Plate': 'Arceus-Psychic',
+      'Icicle Plate': 'Arceus-Ice',
+      'Draco Plate': 'Arceus-Dragon',
+      'Dread Plate': 'Arceus-Dark',
+      'Pixie Plate': 'Arceus-Fairy'
+    }
+  },
+  {
+    defaultSpeciesKey: 'Silvally',
+    itemToSpeciesKey: {
+      'Fight Memory': 'Silvally-Fighting',
+      'Flying Memory': 'Silvally-Flying',
+      'Poison Memory': 'Silvally-Poison',
+      'Ground Memory': 'Silvally-Ground',
+      'Rock Memory': 'Silvally-Rock',
+      'Bug Memory': 'Silvally-Bug',
+      'Ghost Memory': 'Silvally-Ghost',
+      'Steel Memory': 'Silvally-Steel',
+      'Fire Memory': 'Silvally-Fire',
+      'Water Memory': 'Silvally-Water',
+      'Grass Memory': 'Silvally-Grass',
+      'Electric Memory': 'Silvally-Electric',
+      'Psychic Memory': 'Silvally-Psychic',
+      'Ice Memory': 'Silvally-Ice',
+      'Dragon Memory': 'Silvally-Dragon',
+      'Dark Memory': 'Silvally-Dark',
+      'Fairy Memory': 'Silvally-Fairy'
+    }
+  },
+  {
+    defaultSpeciesKey: 'Ogerpon',
+    itemToSpeciesKey: {
+      'Teal Mask': 'Ogerpon',
+      'Wellspring Mask': 'Ogerpon-Wellspring',
+      'Hearthflame Mask': 'Ogerpon-Hearthflame',
+      'Cornerstone Mask': 'Ogerpon-Cornerstone'
+    }
+  },
+  {
+    defaultSpeciesKey: 'Zacian',
+    itemToSpeciesKey: {
+      'Rusty Sword': 'Zacian-Crowned'
+    }
+  },
+  {
+    defaultSpeciesKey: 'Zamazenta',
+    itemToSpeciesKey: {
+      'Rusty Shield': 'Zamazenta-Crowned'
+    }
+  },
+  {
+    defaultSpeciesKey: 'Groudon',
+    itemToSpeciesKey: {
+      'Red Orb': 'Groudon-Primal'
+    }
+  },
+  {
+    defaultSpeciesKey: 'Kyogre',
+    itemToSpeciesKey: {
+      'Blue Orb': 'Kyogre-Primal'
+    }
+  },
+  {
+    defaultSpeciesKey: 'Giratina',
+    itemToSpeciesKey: {
+      'Griseous Orb': 'Giratina-Origin'
+    }
+  }
+];
+
+// Resolves a species key map once so held-item form families can be described declaratively.
+function buildHeldItemFormState(coreData) {
+  if (heldItemFormStateCache.has(coreData)) {
+    return heldItemFormStateCache.get(coreData);
+  }
+
+  const speciesIdsByKey = new Map();
+  for (const mon of Object.values(coreData.species || {})) {
+    speciesIdsByKey.set(mon.key, mon.ID);
+  }
+
+  const itemIdsByName = new Map();
+  for (const item of Object.values(coreData.items || {})) {
+    itemIdsByName.set(item.name, item.ID);
+  }
+
+  const familyBySpeciesId = new Map();
+
+  for (const familySpec of ITEM_FORM_FAMILY_SPECS) {
+    const defaultSpeciesId = speciesIdsByKey.get(familySpec.defaultSpeciesKey);
+    if (!defaultSpeciesId) {
+      continue;
+    }
+
+    const familySpeciesIds = new Set([defaultSpeciesId]);
+    const itemToSpeciesId = new Map();
+
+    for (const [itemName, speciesKey] of Object.entries(familySpec.itemToSpeciesKey)) {
+      const itemId = itemIdsByName.get(itemName);
+      const speciesId = speciesIdsByKey.get(speciesKey);
+      if (!itemId || !speciesId) {
+        continue;
+      }
+
+      itemToSpeciesId.set(itemId, speciesId);
+      familySpeciesIds.add(speciesId);
+    }
+
+    const familyState = { defaultSpeciesId, itemToSpeciesId };
+    for (const speciesId of familySpeciesIds) {
+      familyBySpeciesId.set(speciesId, familyState);
+    }
+  }
+
+  const state = { familyBySpeciesId };
+  heldItemFormStateCache.set(coreData, state);
+  return state;
+}
+
+// Converts one raw species id plus held item into the effective runtime form shown in battle and menus.
+export function resolveEffectiveSpeciesId(monOrSpeciesId, heldItemId, coreData) {
+  const speciesId = typeof monOrSpeciesId === 'number'
+    ? monOrSpeciesId
+    : Number(monOrSpeciesId?.ID) || 0;
+  if (!speciesId || !coreData?.species?.[speciesId]) {
+    return speciesId;
+  }
+
+  const family = buildHeldItemFormState(coreData).familyBySpeciesId.get(speciesId);
+  if (!family) {
+    return speciesId;
+  }
+
+  const normalizedHeldItemId = Math.max(0, Number(heldItemId) || 0);
+  return family.itemToSpeciesId.get(normalizedHeldItemId) || family.defaultSpeciesId;
+}
+
+// Returns the effective species record after held-item form changes are applied.
+export function resolveEffectiveSpecies(monOrSpeciesId, heldItemId, coreData) {
+  const effectiveSpeciesId = resolveEffectiveSpeciesId(monOrSpeciesId, heldItemId, coreData);
+  return effectiveSpeciesId ? coreData?.species?.[effectiveSpeciesId] || null : null;
+}
 
 // Returns the display name used elsewhere in the repo, including As One special cases.
 export function getAbilityDisplayName(coreData, abilityId, nameIndex = 0) {
@@ -208,60 +368,62 @@ function pushEditableMoveOption(pool, byId, mon, saveMetadata, coreData, rawMove
 }
 
 // Builds the full editable move pool for one species and save rules.
-export function buildEditableMovePool(mon, saveMetadata, coreData) {
+export function buildEditableMovePool(mon, saveMetadata, coreData, heldItemId = 0) {
+  const effectiveMon = resolveEffectiveSpecies(mon, heldItemId, coreData) || mon;
   const pool = [];
   const byId = new Map();
 
-  for (const [rawMoveId, moveLevel] of mon.levelupMoves || []) {
-    pushEditableMoveOption(pool, byId, mon, saveMetadata, coreData, rawMoveId, 'Level Up', moveLevel);
+  for (const [rawMoveId, moveLevel] of effectiveMon.levelupMoves || []) {
+    pushEditableMoveOption(pool, byId, effectiveMon, saveMetadata, coreData, rawMoveId, 'Level Up', moveLevel);
   }
 
-  for (const parent of getPreEvolutionLine(mon, coreData)) {
+  for (const parent of getPreEvolutionLine(effectiveMon, coreData)) {
     for (const [rawMoveId, moveLevel] of parent.levelupMoves || []) {
-      pushEditableMoveOption(pool, byId, mon, saveMetadata, coreData, rawMoveId, 'Pre-Evolution', moveLevel);
+      pushEditableMoveOption(pool, byId, effectiveMon, saveMetadata, coreData, rawMoveId, 'Pre-Evolution', moveLevel);
     }
   }
 
-  for (const tmIndex of mon.tmMoves || []) {
+  for (const tmIndex of effectiveMon.tmMoves || []) {
     const tmMoveId = coreData.tmMoves?.[tmIndex];
-    pushEditableMoveOption(pool, byId, mon, saveMetadata, coreData, tmMoveId, 'TM/HM');
+    pushEditableMoveOption(pool, byId, effectiveMon, saveMetadata, coreData, tmMoveId, 'TM/HM');
   }
 
-  for (const tutorIndex of mon.tutorMoves || []) {
+  for (const tutorIndex of effectiveMon.tutorMoves || []) {
     const tutorMoveId = coreData.tutorMoves?.[tutorIndex];
-    pushEditableMoveOption(pool, byId, mon, saveMetadata, coreData, tutorMoveId, 'Tutor');
+    pushEditableMoveOption(pool, byId, effectiveMon, saveMetadata, coreData, tutorMoveId, 'Tutor');
   }
 
-  for (const moveId of mon.eggMoves || []) {
-    pushEditableMoveOption(pool, byId, mon, saveMetadata, coreData, moveId, 'Egg');
+  for (const moveId of effectiveMon.eggMoves || []) {
+    pushEditableMoveOption(pool, byId, effectiveMon, saveMetadata, coreData, moveId, 'Egg');
   }
 
-  for (const moveId of mon.eventMoves || []) {
-    pushEditableMoveOption(pool, byId, mon, saveMetadata, coreData, moveId, 'Event');
+  for (const moveId of effectiveMon.eventMoves || []) {
+    pushEditableMoveOption(pool, byId, effectiveMon, saveMetadata, coreData, moveId, 'Event');
   }
 
-  for (const moveId of mon.prevoMoves || []) {
-    pushEditableMoveOption(pool, byId, mon, saveMetadata, coreData, moveId, 'Pre-Evolution');
+  for (const moveId of effectiveMon.prevoMoves || []) {
+    pushEditableMoveOption(pool, byId, effectiveMon, saveMetadata, coreData, moveId, 'Pre-Evolution');
   }
 
   return pool;
 }
 
 // Builds the default level-up moveset a generated Pokemon should know at a target level.
-export function buildDefaultMoveset(mon, saveMetadata, coreData, level = 5) {
+export function buildDefaultMoveset(mon, saveMetadata, coreData, level = 5, heldItemId = 0) {
+  const effectiveMon = resolveEffectiveSpecies(mon, heldItemId, coreData) || mon;
   const learnedMoves = [];
 
-  for (const [rawMoveId, moveLevel] of mon.levelupMoves || []) {
+  for (const [rawMoveId, moveLevel] of effectiveMon.levelupMoves || []) {
     if (moveLevel > level) {
       continue;
     }
 
-    const resolvedMoveId = resolveMoveId(rawMoveId, mon, saveMetadata, coreData);
+    const resolvedMoveId = resolveMoveId(rawMoveId, effectiveMon, saveMetadata, coreData);
     if (!resolvedMoveId || !coreData.moves[resolvedMoveId]) {
       continue;
     }
 
-    if (isHardcoreEnabled(saveMetadata) && !isHardcoreMoveLegal(mon, resolvedMoveId, coreData)) {
+    if (isHardcoreEnabled(saveMetadata) && !isHardcoreMoveLegal(effectiveMon, resolvedMoveId, coreData)) {
       continue;
     }
 
@@ -276,11 +438,12 @@ export function buildDefaultMoveset(mon, saveMetadata, coreData, level = 5) {
 }
 
 // Returns the displayable ability pool after randomizer and Hardcore overrides are applied.
-export function resolveAbilityPool(mon, saveMetadata, coreData) {
+export function resolveAbilityPool(mon, saveMetadata, coreData, heldItemId = 0) {
+  const effectiveMon = resolveEffectiveSpecies(mon, heldItemId, coreData) || mon;
   const slotDefinitions = [
-    { slotKey: 'primary', slotLabel: 'Primary', ability: mon.abilities?.[1] },
-    { slotKey: 'secondary', slotLabel: 'Secondary', ability: mon.abilities?.[2] },
-    { slotKey: 'hidden', slotLabel: 'Hidden', ability: mon.abilities?.[0] }
+    { slotKey: 'primary', slotLabel: 'Primary', ability: effectiveMon.abilities?.[1] },
+    { slotKey: 'secondary', slotLabel: 'Secondary', ability: effectiveMon.abilities?.[2] },
+    { slotKey: 'hidden', slotLabel: 'Hidden', ability: effectiveMon.abilities?.[0] }
   ];
   const state = buildHardcoreState(coreData);
   const results = [];
@@ -297,12 +460,12 @@ export function resolveAbilityPool(mon, saveMetadata, coreData) {
         saveMetadata.trainedId,
         Boolean(saveMetadata.restricted),
         originalId,
-        mon.ID
+        effectiveMon.ID
       );
     }
 
     if (isHardcoreEnabled(saveMetadata)) {
-      const specialOverride = state.specialAbilityReplacements.get(mon.ID);
+      const specialOverride = state.specialAbilityReplacements.get(effectiveMon.ID);
       if (specialOverride?.has(resolvedId)) {
         resolvedId = specialOverride.get(resolvedId);
       } else if (state.abilityReplacements.has(resolvedId)) {
@@ -401,10 +564,13 @@ export function estimateLevelFromExperience(mon, exp, coreData) {
 }
 
 // Calculates neutral-nature stats for a generated level-5 Pokemon with 31 IVs and 0 EVs.
-export function buildNeutralStatSet(mon, level = 5) {
+export function buildNeutralStatSet(mon, level = 5, heldItemId = 0, coreData = null) {
+  const effectiveMon = coreData
+    ? (resolveEffectiveSpecies(mon, heldItemId, coreData) || mon)
+    : mon;
   const iv = 31;
   const ev = 0;
-  const [hpBase, atkBase, defBase, speBase, spaBase, spdBase] = mon.stats;
+  const [hpBase, atkBase, defBase, speBase, spaBase, spdBase] = effectiveMon.stats;
   const hp = Math.floor(((2 * hpBase + iv + Math.floor(ev / 4)) * level) / 100) + level + 10;
   const stat = base => Math.floor(((2 * base + iv + Math.floor(ev / 4)) * level) / 100) + 5;
 
@@ -419,15 +585,16 @@ export function buildNeutralStatSet(mon, level = 5) {
 }
 
 // Bundles every generated field the save writer needs for one target species.
-export function buildPokemonBlueprint(mon, saveMetadata, coreData, level = 5) {
-  const moveIds = buildDefaultMoveset(mon, saveMetadata, coreData, level);
+export function buildPokemonBlueprint(mon, saveMetadata, coreData, level = 5, heldItemId = 0) {
+  const effectiveMon = resolveEffectiveSpecies(mon, heldItemId, coreData) || mon;
+  const moveIds = buildDefaultMoveset(mon, saveMetadata, coreData, level, heldItemId);
   return {
-    mon,
+    mon: effectiveMon,
     level,
-    exp: calculateExperienceForLevel(getGrowthRateId(mon, coreData), level),
+    exp: calculateExperienceForLevel(getGrowthRateId(effectiveMon, coreData), level),
     moveIds,
     pp: moveIds.map(moveId => getMaxMovePp(coreData.moves[moveId]?.pp || 0)),
-    stats: buildNeutralStatSet(mon, level),
-    abilityPool: resolveAbilityPool(mon, saveMetadata, coreData)
+    stats: buildNeutralStatSet(effectiveMon, level),
+    abilityPool: resolveAbilityPool(mon, saveMetadata, coreData, heldItemId)
   };
 }
