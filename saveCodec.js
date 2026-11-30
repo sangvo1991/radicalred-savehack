@@ -1,4 +1,9 @@
-import { buildEditableMovePool, buildPokemonBlueprint, estimateLevelFromExperience } from './pokemonLogic.js';
+import {
+  buildEditableMovePool,
+  buildPokemonBlueprint,
+  estimateLevelFromExperience,
+  getMaxMovePp
+} from './pokemonLogic.js';
 
 const NAME_OFFSET = 0x000;
 const TRAINED_ID_OFFSET = 0x00A;
@@ -109,6 +114,8 @@ const DEFAULT_FRIENDSHIP = 70;
 const DEFAULT_MET_GAME = 0x04;
 const DEFAULT_POKEBALL_ID = 0x03;
 const ALL_31_IVS_BITFIELD = 0x3FFFFFFF;
+const HIDDEN_ABILITY_IV_MASK = 0x80000000;
+const NON_HIDDEN_ABILITY_IV_MASK = 0x7FFFFFFF;
 const PARTY_TEMPLATE_HEX = 'f37706ef909346ffc4dde6d5d7dcddff2c220202c2ffffffffffff000000000099018b00dd0000000065030011015d009c0000000a190523000000000000000000000000009d0502ffffff3f000000000000000005ff19001a00100010000e0010001100';
 
 // Converts a compact hex template into mutable bytes for fallback party entry creation.
@@ -157,6 +164,50 @@ function writeUint32LE(bytes, offset, value) {
   bytes[offset + 1] = (value >>> 8) & 0xFF;
   bytes[offset + 2] = (value >>> 16) & 0xFF;
   bytes[offset + 3] = (value >>> 24) & 0xFF;
+}
+
+// Normalizes ability-slot labels so save edits can share one consistent code path.
+function normalizeAbilitySlotKey(abilitySlotKey, fallback = 'primary') {
+  return abilitySlotKey === 'secondary' || abilitySlotKey === 'hidden' || abilitySlotKey === 'primary'
+    ? abilitySlotKey
+    : fallback;
+}
+
+// Decodes the stored ability slot from the RR save's personality and hidden-ability flag bits.
+function getStoredAbilitySlotKey(personality, ivsValue) {
+  if ((ivsValue & HIDDEN_ABILITY_IV_MASK) !== 0) {
+    return 'hidden';
+  }
+
+  return (personality & 0x01) === 1 ? 'secondary' : 'primary';
+}
+
+// Expands a move list into direct party PP bytes with every move fully PP-maxed.
+function buildStoredMovePpValues(moveIds, coreData) {
+  const ppValues = [0, 0, 0, 0];
+  moveIds.slice(0, 4).forEach((moveId, moveIndex) => {
+    ppValues[moveIndex] = getMaxMovePp(coreData.moves?.[moveId]?.pp || 0);
+  });
+  return ppValues;
+}
+
+// Encodes box PP bonuses so every stored move behaves as if all three PP Ups were used.
+function buildMaxedBoxPpBonuses(moveIds) {
+  let bonuses = 0;
+  moveIds.slice(0, 4).forEach((moveId, moveIndex) => {
+    if (Number(moveId) > 0) {
+      bonuses |= 0x03 << (moveIndex * 2);
+    }
+  });
+  return bonuses;
+}
+
+// Writes or clears the hidden-ability flag while leaving the rest of the IV payload untouched.
+function applyHiddenAbilityFlag(ivsValue, abilitySlotKey) {
+  const normalizedAbilitySlotKey = normalizeAbilitySlotKey(abilitySlotKey);
+  return normalizedAbilitySlotKey === 'hidden'
+    ? ((ivsValue | HIDDEN_ABILITY_IV_MASK) >>> 0)
+    : ((ivsValue & NON_HIDDEN_ABILITY_IV_MASK) >>> 0);
 }
 
 // Decodes one save-format string using the same terminators as the live parser.
@@ -525,6 +576,9 @@ function buildSyntheticEmptyBoxSlot(boxNumber, slotIndex) {
     exp: 0,
     heldItemId: 0,
     shiny: false,
+    personality: 0,
+    ivsValue: 0,
+    abilitySlotKey: 'primary',
     moveIds: []
   };
 }
@@ -541,7 +595,9 @@ function ensureBoxHasAllSlots(box) {
 function parsePartySlot(saveBlock1, slotIndex, coreData) {
   const entryOffset = PARTY_POKEMON_SAVE_BLOCK1_OFFSET + slotIndex * PARTY_POKEMON_SIZE;
   const rawBytes = copyBufferBytes(saveBlock1, entryOffset, PARTY_POKEMON_SIZE);
+  const personality = readUint32LE(rawBytes, 0x00);
   const speciesId = readUint16LE(rawBytes, PARTY_POKEMON_SPECIES_OFFSET);
+  const ivsValue = readUint32LE(rawBytes, PARTY_POKEMON_IVS_OFFSET);
   const nickname = decodeSaveString(
     rawBytes,
     POKEMON_NAME_OFFSET,
@@ -580,7 +636,10 @@ function parsePartySlot(saveBlock1, slotIndex, coreData) {
       coreData.abilityRandomizer.CHARACTER_ENCODINGS
     ),
     trainerId,
-    shiny: present && isShinyPersonality(readUint32LE(rawBytes, 0x00), trainerId),
+    shiny: present && isShinyPersonality(personality, trainerId),
+    personality,
+    ivsValue,
+    abilitySlotKey: present ? getStoredAbilitySlotKey(personality, ivsValue) : 'primary',
     level: present ? rawBytes[PARTY_POKEMON_LEVEL_OFFSET] : 0,
     exp: present ? readUint32LE(rawBytes, PARTY_POKEMON_EXP_OFFSET) : 0,
     heldItemId: present ? readUint16LE(rawBytes, PARTY_POKEMON_HELD_ITEM_OFFSET) : 0,
@@ -600,7 +659,9 @@ function parseBoxSlot(state, boxNumber, slotIndex, coreData) {
   const { storageKey, entryOffset } = getBoxSlotLocation(boxNumber, slotIndex);
   const buffer = getStateBuffer(state, storageKey);
   const rawBytes = copyBufferBytes(buffer, entryOffset, BOX_POKEMON_SIZE);
+  const personality = readUint32LE(rawBytes, 0x00);
   const speciesId = readUint16LE(rawBytes, BOX_POKEMON_SPECIES_OFFSET);
+  const ivsValue = readUint32LE(rawBytes, BOX_POKEMON_IVS_OFFSET);
   const nickname = decodeSaveString(
     rawBytes,
     POKEMON_NAME_OFFSET,
@@ -634,7 +695,10 @@ function parseBoxSlot(state, boxNumber, slotIndex, coreData) {
       coreData.abilityRandomizer.CHARACTER_ENCODINGS
     ),
     trainerId,
-    shiny: present && isShinyPersonality(readUint32LE(rawBytes, 0x00), trainerId),
+    shiny: present && isShinyPersonality(personality, trainerId),
+    personality,
+    ivsValue,
+    abilitySlotKey: present ? getStoredAbilitySlotKey(personality, ivsValue) : 'primary',
     level: present && mon ? estimateLevelFromExperience(mon, exp, coreData) : 0,
     exp,
     heldItemId: present ? readUint16LE(rawBytes, BOX_POKEMON_HELD_ITEM_OFFSET) : 0,
@@ -722,34 +786,103 @@ export function formatSaveFlags(metadata) {
   return flags.length ? flags.join(' / ') : 'No changes';
 }
 
-// Chooses a stable personality value while forcing neutral nature and the primary ability slot.
-// Shiny personalities are constructed against the save's full trainer ID.
-function buildPersonalityValue(trainedId, speciesId, positionSeed, shiny = false) {
+// Chooses a stable personality value while forcing neutral nature and a requested normal-ability slot.
+// Hidden abilities are stored in the IV flag instead, so they reuse the primary personality parity.
+function buildPersonalityValue(trainedId, speciesId, positionSeed, shiny = false, abilitySlotKey = 'primary') {
+  const normalizedAbilitySlotKey = normalizeAbilitySlotKey(abilitySlotKey);
+  const targetAbilityBit = normalizedAbilitySlotKey === 'secondary' ? 1 : 0;
   let value = (
     Math.imul((trainedId >>> 0) || 1, 1664525)
     + Math.imul((speciesId >>> 0) || 1, 1013904223)
     + positionSeed * 97
   ) >>> 0;
-  value = (value - (value % 50)) >>> 0;
+  value = (value - (value % 50) + (targetAbilityBit === 1 ? 25 : 0)) >>> 0;
 
   if (!shiny) {
-    return value === 0 ? 50 : value;
+    if (value !== 0) {
+      return value;
+    }
+
+    return targetAbilityBit === 1 ? 25 : 50;
   }
 
   const trainerXor = ((trainedId & 0xFFFF) ^ (trainedId >>> 16)) & 0xFFFF;
-  const startLow = (speciesId * 977 + positionSeed * 131) & 0xFFFF;
-  for (let offset = 0; offset <= 0xFFFF; offset += 1) {
+  let startLow = (speciesId * 977 + positionSeed * 131) & 0xFFFF;
+  if ((startLow & 0x01) !== targetAbilityBit) {
+    startLow = (startLow + 1) & 0xFFFF;
+  }
+
+  for (let offset = 0; offset <= 0xFFFF; offset += 2) {
     const low = (startLow + offset) & 0xFFFF;
     for (let shinyValue = 0; shinyValue < 8; shinyValue += 1) {
       const high = (trainerXor ^ low ^ shinyValue) & 0xFFFF;
       const personality = ((((high << 16) >>> 0) | low) >>> 0);
-      if (personality % 50 === 0 && personality !== 0) {
+      if (personality % 25 === 0 && (personality & 0x01) === targetAbilityBit && personality !== 0) {
         return personality;
       }
     }
   }
 
   throw new Error('Unable to construct a shiny personality value.');
+}
+
+// Retargets an existing Pokemon to primary or secondary ability while preserving nature and shiny state.
+function buildRetargetedAbilityPersonality(currentPersonality, trainerId, abilitySlotKey) {
+  const normalizedAbilitySlotKey = normalizeAbilitySlotKey(abilitySlotKey);
+  const currentValue = currentPersonality >>> 0;
+  if (normalizedAbilitySlotKey === 'hidden') {
+    return currentValue;
+  }
+
+  const targetAbilityBit = normalizedAbilitySlotKey === 'secondary' ? 1 : 0;
+  if ((currentValue & 0x01) === targetAbilityBit) {
+    return currentValue;
+  }
+
+  const targetNature = currentValue % 25;
+  const trainerXor = ((trainerId & 0xFFFF) ^ (trainerId >>> 16)) & 0xFFFF;
+  const shouldBeShiny = isShinyPersonality(currentValue, trainerId);
+
+  for (let low = targetAbilityBit; low <= 0xFFFF; low += 2) {
+    if (shouldBeShiny) {
+      for (let personalityXor = 0; personalityXor < 8; personalityXor += 1) {
+        const high = (trainerXor ^ low ^ personalityXor) & 0xFFFF;
+        const personality = ((((high << 16) >>> 0) | low) >>> 0);
+        if (personality % 25 === targetNature) {
+          return personality;
+        }
+      }
+      continue;
+    }
+
+    const high = (trainerXor ^ low ^ 8) & 0xFFFF;
+    const personality = ((((high << 16) >>> 0) | low) >>> 0);
+    if (personality % 25 === targetNature) {
+      return personality;
+    }
+  }
+
+  throw new Error('Unable to update this Pokemon\'s ability slot.');
+}
+
+// Applies one requested ability slot to a stored entry without disturbing unrelated save fields.
+function applyStoredAbilitySelection(entryBytes, ivsOffset, trainerId, abilitySlotKey) {
+  const normalizedAbilitySlotKey = normalizeAbilitySlotKey(abilitySlotKey);
+  const currentIvsValue = readUint32LE(entryBytes, ivsOffset);
+  const updatedIvsValue = applyHiddenAbilityFlag(currentIvsValue, normalizedAbilitySlotKey);
+  writeUint32LE(entryBytes, ivsOffset, updatedIvsValue);
+
+  if (normalizedAbilitySlotKey === 'hidden') {
+    return;
+  }
+
+  const currentPersonality = readUint32LE(entryBytes, 0x00);
+  const updatedPersonality = buildRetargetedAbilityPersonality(
+    currentPersonality,
+    trainerId,
+    normalizedAbilitySlotKey
+  );
+  writeUint32LE(entryBytes, 0x00, updatedPersonality);
 }
 
 // Rebuilds personality only when a stored Pokemon's shiny status changes.
@@ -810,7 +943,7 @@ function buildMetInfo(level, playerGender) {
 }
 
 // Creates one fully populated party record from a target species and the save's trainer metadata.
-function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, shiny = false) {
+function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary') {
   const mon = coreData.species[speciesId];
   if (!mon) {
     throw new Error(`Unknown species id ${speciesId}.`);
@@ -821,7 +954,13 @@ function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, 
     ? state.partySlots[slotIndex].rawBytes
     : findPartyDonorBytes(state);
   const entryBytes = new Uint8Array(donorBytes);
-  const personality = buildPersonalityValue(state.metadata.trainedId, speciesId, slotIndex + 1, shiny);
+  const personality = buildPersonalityValue(
+    state.metadata.trainedId,
+    speciesId,
+    slotIndex + 1,
+    shiny,
+    abilitySlotKey
+  );
 
   writeUint32LE(entryBytes, 0x00, personality);
   writeUint32LE(entryBytes, 0x04, state.metadata.trainedId);
@@ -847,7 +986,11 @@ function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, 
     entryBytes[PARTY_POKEMON_PP_OFFSET + moveIndex] = blueprint.pp[moveIndex];
   });
 
-  writeUint32LE(entryBytes, PARTY_POKEMON_IVS_OFFSET, ALL_31_IVS_BITFIELD);
+  writeUint32LE(
+    entryBytes,
+    PARTY_POKEMON_IVS_OFFSET,
+    applyHiddenAbilityFlag(ALL_31_IVS_BITFIELD, abilitySlotKey)
+  );
   entryBytes.subarray(0x4C, 0x54).fill(0);
   entryBytes[PARTY_POKEMON_LEVEL_OFFSET] = blueprint.level;
   entryBytes[PARTY_POKEMON_LEVEL_OFFSET + 1] = 0xFF;
@@ -863,7 +1006,7 @@ function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, 
 }
 
 // Creates one fully populated boxed entry using RR's 58-byte compressed box format.
-function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldItemId = 0, shiny = false) {
+function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary') {
   const mon = coreData.species[speciesId];
   if (!mon) {
     throw new Error(`Unknown species id ${speciesId}.`);
@@ -878,7 +1021,8 @@ function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldIte
     state.metadata.trainedId,
     speciesId,
     ((boxNumber - 1) * BOX_CAPACITY) + slotIndex + 1,
-    shiny
+    shiny,
+    abilitySlotKey
   );
   const entryBytes = new Uint8Array(BOX_POKEMON_SIZE);
 
@@ -901,7 +1045,7 @@ function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldIte
   writeUint16LE(entryBytes, BOX_POKEMON_SPECIES_OFFSET, speciesId);
   writeUint16LE(entryBytes, BOX_POKEMON_HELD_ITEM_OFFSET, heldItemId > 0 ? heldItemId : 0);
   writeUint32LE(entryBytes, BOX_POKEMON_EXP_OFFSET, blueprint.exp);
-  entryBytes[BOX_POKEMON_PP_BONUSES_OFFSET] = 0;
+  entryBytes[BOX_POKEMON_PP_BONUSES_OFFSET] = buildMaxedBoxPpBonuses(blueprint.moveIds);
   entryBytes[BOX_POKEMON_FRIENDSHIP_OFFSET] = DEFAULT_FRIENDSHIP;
   entryBytes[BOX_POKEMON_POKEBALL_OFFSET] = DEFAULT_POKEBALL_ID;
   entryBytes.set(packBoxMoveIds(blueprint.moveIds), BOX_POKEMON_MOVES_OFFSET);
@@ -913,7 +1057,11 @@ function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldIte
     BOX_POKEMON_MET_INFO_OFFSET,
     buildMetInfo(blueprint.level, state.metadata.playerGender)
   );
-  writeUint32LE(entryBytes, BOX_POKEMON_IVS_OFFSET, ALL_31_IVS_BITFIELD);
+  writeUint32LE(
+    entryBytes,
+    BOX_POKEMON_IVS_OFFSET,
+    applyHiddenAbilityFlag(ALL_31_IVS_BITFIELD, abilitySlotKey)
+  );
 
   return entryBytes;
 }
@@ -1038,18 +1186,45 @@ export function applyBoxShinyChange(state, boxNumber, slotIndex, shiny, coreData
   hydrateSaveState(state, coreData);
 }
 
+// Applies one randomized-ability selection to a selected party slot and refreshes derived state.
+export function applyPartyAbilityChange(state, slotIndex, abilitySlotKey, coreData) {
+  const slot = state.partySlots?.[slotIndex];
+  if (!slot?.present) {
+    throw new Error('Only existing Pokemon can have their ability edited.');
+  }
+
+  const entryOffset = PARTY_POKEMON_SAVE_BLOCK1_OFFSET + slotIndex * PARTY_POKEMON_SIZE;
+  const entryBytes = state.saveBlock1.subarray(entryOffset, entryOffset + PARTY_POKEMON_SIZE);
+  applyStoredAbilitySelection(entryBytes, PARTY_POKEMON_IVS_OFFSET, slot.trainerId, abilitySlotKey);
+  hydrateSaveState(state, coreData);
+}
+
+// Applies one randomized-ability selection to a selected box slot and refreshes derived state.
+export function applyBoxAbilityChange(state, boxNumber, slotIndex, abilitySlotKey, coreData) {
+  const slot = state.boxes?.[boxNumber - 1]?.slots?.[slotIndex];
+  if (!slot?.present) {
+    throw new Error('Only existing Pokemon can have their ability edited.');
+  }
+
+  const { storageKey, entryOffset } = getBoxSlotLocation(boxNumber, slotIndex);
+  const entryBytes = getStateBuffer(state, storageKey).subarray(entryOffset, entryOffset + BOX_POKEMON_SIZE);
+  applyStoredAbilitySelection(entryBytes, BOX_POKEMON_IVS_OFFSET, slot.trainerId, abilitySlotKey);
+  hydrateSaveState(state, coreData);
+}
+
 // Applies one edited move list to a selected party slot and refreshes derived state.
 export function applyPartyMoveChange(state, slotIndex, moveIds, coreData) {
   const slot = state.partySlots?.[slotIndex];
   const appliedMoveIds = validateEditedMoveIds(slot, moveIds, state, coreData);
   const entryOffset = PARTY_POKEMON_SAVE_BLOCK1_OFFSET + slotIndex * PARTY_POKEMON_SIZE;
   const entryBytes = state.saveBlock1.subarray(entryOffset, entryOffset + PARTY_POKEMON_SIZE);
+  const ppValues = buildStoredMovePpValues(appliedMoveIds, coreData);
 
   entryBytes.subarray(PARTY_POKEMON_MOVES_OFFSET, PARTY_POKEMON_MOVES_OFFSET + 8).fill(0);
   entryBytes.subarray(PARTY_POKEMON_PP_OFFSET, PARTY_POKEMON_PP_OFFSET + 4).fill(0);
   appliedMoveIds.forEach((moveId, moveIndex) => {
     writeUint16LE(entryBytes, PARTY_POKEMON_MOVES_OFFSET + moveIndex * 2, moveId);
-    entryBytes[PARTY_POKEMON_PP_OFFSET + moveIndex] = coreData.moves?.[moveId]?.pp || 0;
+    entryBytes[PARTY_POKEMON_PP_OFFSET + moveIndex] = ppValues[moveIndex];
   });
 
   hydrateSaveState(state, coreData);
@@ -1063,14 +1238,14 @@ export function applyBoxMoveChange(state, boxNumber, slotIndex, moveIds, coreDat
   const buffer = getStateBuffer(state, storageKey);
   const entryBytes = buffer.subarray(entryOffset, entryOffset + BOX_POKEMON_SIZE);
 
-  entryBytes[BOX_POKEMON_PP_BONUSES_OFFSET] = 0;
+  entryBytes[BOX_POKEMON_PP_BONUSES_OFFSET] = buildMaxedBoxPpBonuses(appliedMoveIds);
   entryBytes.set(packBoxMoveIds(appliedMoveIds), BOX_POKEMON_MOVES_OFFSET);
   hydrateSaveState(state, coreData);
 }
 
 // Applies one species replacement to a selected party slot and refreshes derived state.
-export function applyPartySpeciesChange(state, slotIndex, speciesId, coreData, heldItemId = 0, shiny = false) {
-  const entryBytes = buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId, shiny);
+export function applyPartySpeciesChange(state, slotIndex, speciesId, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary') {
+  const entryBytes = buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId, shiny, abilitySlotKey);
   const entryOffset = PARTY_POKEMON_SAVE_BLOCK1_OFFSET + slotIndex * PARTY_POKEMON_SIZE;
   state.saveBlock1.set(entryBytes, entryOffset);
   state.saveBlock1[PARTY_COUNT_SAVE_BLOCK1_OFFSET] = Math.max(state.saveBlock1[PARTY_COUNT_SAVE_BLOCK1_OFFSET] || 0, slotIndex + 1);
@@ -1078,10 +1253,10 @@ export function applyPartySpeciesChange(state, slotIndex, speciesId, coreData, h
 }
 
 // Applies one species replacement to a selected box slot and refreshes derived state.
-export function applyBoxSpeciesChange(state, boxNumber, slotIndex, speciesId, coreData, heldItemId = 0, shiny = false) {
+export function applyBoxSpeciesChange(state, boxNumber, slotIndex, speciesId, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary') {
   const { storageKey, entryOffset } = getBoxSlotLocation(boxNumber, slotIndex);
   const buffer = getStateBuffer(state, storageKey);
-  const entryBytes = buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldItemId, shiny);
+  const entryBytes = buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldItemId, shiny, abilitySlotKey);
   buffer.set(entryBytes, entryOffset);
   hydrateSaveState(state, coreData);
 }

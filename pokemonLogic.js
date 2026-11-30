@@ -20,6 +20,16 @@ export function getAbilityDisplayName(coreData, abilityId, nameIndex = 0) {
   return coreData.abilities[abilityId].names[nameIndex] || coreData.abilities[abilityId].names[0];
 }
 
+// Expands a move's base PP to its fully boosted cap with all three PP Ups applied.
+export function getMaxMovePp(basePp) {
+  const numericBasePp = Number(basePp) || 0;
+  if (numericBasePp <= 0) {
+    return 0;
+  }
+
+  return Math.floor((numericBasePp * 8) / 5);
+}
+
 // Resolves the hardcore move-ban and ability-replacement tables into fast lookups.
 export function buildHardcoreState(coreData) {
   if (hardcoreStateCache.has(coreData)) {
@@ -416,7 +426,7 @@ export function buildPokemonBlueprint(mon, saveMetadata, coreData, level = 5) {
     level,
     exp: calculateExperienceForLevel(getGrowthRateId(mon, coreData), level),
     moveIds,
-    pp: moveIds.map(moveId => coreData.moves[moveId]?.pp || 0),
+    pp: moveIds.map(moveId => getMaxMovePp(coreData.moves[moveId]?.pp || 0)),
     stats: buildNeutralStatSet(mon, level),
     abilityPool: resolveAbilityPool(mon, saveMetadata, coreData)
   };

@@ -502,7 +502,8 @@ button:disabled {
   position: relative;
 }
 
-.field input {
+.field input,
+.field select {
   width: 100%;
   padding: 0.2rem;
   border-radius: 3px;
@@ -518,7 +519,9 @@ button:disabled {
 }
 
 .field input:hover,
-.field input:focus {
+.field input:focus,
+.field select:hover,
+.field select:focus {
   background: rgba(159, 220, 255, 0.08);
   border-color: #8ea2b7;
   outline: none;
@@ -895,7 +898,8 @@ button,
   font-size: 0.68rem;
 }
 
-.field input {
+.field input,
+.field select {
   min-height: 44px;
   padding: 0.55rem 0.7rem;
   border-radius: 8px;

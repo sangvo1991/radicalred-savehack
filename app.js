@@ -12,11 +12,13 @@ import {
   resolveAbilityPool
 } from './pokemonLogic.js';
 import {
+  applyBoxAbilityChange,
   applyBoxMoveChange,
   applyBoxHeldItemChange,
   applyBoxShinyChange,
   applyPcItemChange,
   applyBoxSpeciesChange,
+  applyPartyAbilityChange,
   applyPartyMoveChange,
   applyPartyHeldItemChange,
   applyPartyShinyChange,
@@ -61,6 +63,7 @@ const elements = {
   selectedTargetLabel: document.getElementById('selectedTargetLabel'),
   selectedCurrentPokemon: document.getElementById('selectedCurrentPokemon'),
   shinyInput: document.getElementById('shinyInput'),
+  abilitySelect: document.getElementById('abilitySelect'),
   pokemonItemNameInput: document.getElementById('pokemonItemNameInput'),
   pokemonItemSuggestionList: document.getElementById('pokemonItemSuggestionList'),
   currentSlotDetail: document.getElementById('currentSlotDetail'),
@@ -105,6 +108,7 @@ let visibleMoveSuggestions = [];
 let activeMoveSuggestionIndex = -1;
 let activeMoveSuggestionFieldIndex = -1;
 let moveSuggestionHideTimer = null;
+let preferredAbilitySlotKey = '';
 const BOX_CAPACITY = 30;
 const ITEM_SLOT_COUNT = 30;
 const MOVE_SLOT_COUNT = 4;
@@ -503,19 +507,139 @@ function createDetailLine(label, value) {
 
 // Resolves the current slot's visible abilities using the loaded save's randomizer rules.
 function formatSlotAbilityNames(slot) {
-  if (!workingSave || !slot?.present) {
+  const abilityPool = getSlotAbilityPool(slot);
+  if (!abilityPool.length) {
     return 'None';
+  }
+
+  return abilityPool.map(formatAbilityOptionLabel).join(', ');
+}
+
+// Formats one selectable randomized ability so the editor shows slot and resolved name together.
+function formatAbilityOptionLabel(ability) {
+  return `${ability.slotLabel}: ${ability.resolvedName}`;
+}
+
+// Resolves the randomized ability pool for one visible slot using the active save rules.
+function getSlotAbilityPool(slot) {
+  if (!workingSave || !slot?.present) {
+    return [];
   }
 
   const mon = coreData.species?.[slot.speciesId];
   if (!mon) {
-    return 'Unknown';
+    return [];
   }
 
-  const abilityPool = resolveAbilityPool(mon, workingSave.metadata, coreData);
-  return abilityPool.length
-    ? abilityPool.map(ability => ability.resolvedName).join(', ')
-    : 'None';
+  return resolveAbilityPool(mon, workingSave.metadata, coreData);
+}
+
+// Finds the best matching ability option for one slot key, falling back to the first option.
+function findAbilityOption(abilityPool, abilitySlotKey) {
+  if (!abilityPool.length) {
+    return null;
+  }
+
+  return abilityPool.find(ability => ability.slotKey === abilitySlotKey) || abilityPool[0];
+}
+
+// Returns the active slot ability's resolved display name from the loaded randomized pool.
+function formatCurrentSlotAbilityName(slot) {
+  const currentAbility = findAbilityOption(getSlotAbilityPool(slot), slot?.abilitySlotKey);
+  return currentAbility?.resolvedName || 'None';
+}
+
+// Chooses which species currently drives the ability editor: the typed replacement or the selected slot.
+function getAbilityEditorContext() {
+  const slot = getSelectedSlot();
+  if (!workingSave || !selectedTarget) {
+    return { slot, mon: null, abilityPool: [], source: 'none' };
+  }
+
+  const typedSpeciesName = elements.speciesNameInput.value.trim();
+  if (typedSpeciesName) {
+    const typedMon = lookupSpeciesByName(coreData, typedSpeciesName);
+    if (!typedMon) {
+      return { slot, mon: null, abilityPool: [], source: 'invalid' };
+    }
+
+    return {
+      slot,
+      mon: typedMon,
+      abilityPool: resolveAbilityPool(typedMon, workingSave.metadata, coreData),
+      source: 'replacement'
+    };
+  }
+
+  if (!slot?.present) {
+    return { slot, mon: null, abilityPool: [], source: 'empty' };
+  }
+
+  const mon = coreData.species?.[slot.speciesId] || null;
+  return {
+    slot,
+    mon,
+    abilityPool: mon ? resolveAbilityPool(mon, workingSave.metadata, coreData) : [],
+    source: mon ? 'current' : 'invalid'
+  };
+}
+
+// Rebuilds the ability selector so it only offers randomized abilities legal for the active species.
+function renderAbilityEditor() {
+  const { slot, abilityPool, source } = getAbilityEditorContext();
+  elements.abilitySelect.replaceChildren();
+
+  const appendPlaceholder = message => {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = message;
+    elements.abilitySelect.appendChild(option);
+  };
+
+  if (!workingSave || !selectedTarget) {
+    appendPlaceholder('Load a save first');
+    elements.abilitySelect.disabled = true;
+    preferredAbilitySlotKey = '';
+    return;
+  }
+
+  if (!abilityPool.length) {
+    appendPlaceholder(source === 'invalid' ? 'Choose a valid Pokemon first' : 'Select a valid Pokemon slot first');
+    elements.abilitySelect.disabled = true;
+    preferredAbilitySlotKey = '';
+    return;
+  }
+
+  abilityPool.forEach(ability => {
+    const option = document.createElement('option');
+    option.value = ability.slotKey;
+    option.textContent = formatAbilityOptionLabel(ability);
+    elements.abilitySelect.appendChild(option);
+  });
+
+  const selectedAbility = findAbilityOption(
+    abilityPool,
+    preferredAbilitySlotKey || elements.abilitySelect.value || slot?.abilitySlotKey || 'primary'
+  );
+  elements.abilitySelect.disabled = false;
+  elements.abilitySelect.value = selectedAbility?.slotKey || abilityPool[0].slotKey;
+  preferredAbilitySlotKey = elements.abilitySelect.value;
+}
+
+// Restores the selected slot's current ability choice whenever the target Pokemon changes.
+function hydrateAbilityEditorFromSelectedSlot() {
+  const slot = getSelectedSlot();
+  preferredAbilitySlotKey = slot?.present ? slot.abilitySlotKey : '';
+  renderAbilityEditor();
+}
+
+// Resolves the currently selected ability slot, falling back to the first legal randomized option.
+function resolveSelectedAbilitySlotKey() {
+  const { abilityPool } = getAbilityEditorContext();
+  return findAbilityOption(
+    abilityPool,
+    elements.abilitySelect.value || preferredAbilitySlotKey || 'primary'
+  )?.slotKey || 'primary';
 }
 
 // Scores one suggestion against the current query so the five visible rows stay relevant.
@@ -1274,6 +1398,7 @@ function handleImportFavorites() {
       false
     );
     clearDeletedPokemonUndo();
+    hydrateAbilityEditorFromSelectedSlot();
     hydratePokemonItemEditorFromSelectedSlot();
     hydrateMoveEditorFromSelectedSlot();
     renderAll();
@@ -1355,6 +1480,7 @@ function renderPartyGrid() {
     button.addEventListener('click', () => {
       selectedTarget = { kind: 'party', slotIndex: slot.slotIndex };
       resetPokemonReplacementEditor();
+      hydrateAbilityEditorFromSelectedSlot();
       hydrateMoveEditorFromSelectedSlot();
       hydratePokemonItemEditorFromSelectedSlot();
       persistWorkingSave();
@@ -1429,6 +1555,7 @@ function renderBoxGrid() {
         slotIndex: slot.slotIndex
       };
       resetPokemonReplacementEditor();
+      hydrateAbilityEditorFromSelectedSlot();
       hydrateMoveEditorFromSelectedSlot();
       hydratePokemonItemEditorFromSelectedSlot();
       persistWorkingSave();
@@ -1511,7 +1638,8 @@ function renderCurrentSlotDetail() {
     createDetailLine('Trainer', slot.present ? `${slot.trainerName || '-'} / ${slot.trainerId}` : '-'),
     createDetailLine('Level', slot.present ? String(slot.level) : '-'),
     createDetailLine('Held Item', slot.present && slot.heldItemId ? getItemName(slot.heldItemId) : 'None'),
-    createDetailLine('Abilities', formatSlotAbilityNames(slot)),
+    createDetailLine('Current Ability', slot.present ? formatCurrentSlotAbilityName(slot) : 'None'),
+    createDetailLine('Ability Pool', formatSlotAbilityNames(slot)),
     createDetailLine('Moves', slot.present ? formatMoveNames(slot.moveIds) : 'None')
   ];
 
@@ -1575,6 +1703,7 @@ function renderCurrentItemDetail() {
 // Builds the generated replacement preview for the currently typed species name.
 function renderReplacementPreview() {
   elements.replacementPreview.replaceChildren();
+  renderAbilityEditor();
   const inputValue = elements.speciesNameInput.value.trim();
 
   if (!workingSave || !selectedTarget) {
@@ -1598,8 +1727,9 @@ function renderReplacementPreview() {
 
   elements.replacementPreview.className = 'detail-body';
   const blueprint = buildPokemonBlueprint(mon, workingSave.metadata, coreData, 5);
+  const selectedAbility = findAbilityOption(blueprint.abilityPool, resolveSelectedAbilitySlotKey());
   const abilityNames = blueprint.abilityPool.length
-    ? blueprint.abilityPool.map(ability => ability.resolvedName).join(', ')
+    ? blueprint.abilityPool.map(formatAbilityOptionLabel).join(', ')
     : 'None';
   const heldItemInputValue = elements.pokemonItemNameInput.value.trim();
   const heldItem = heldItemInputValue ? lookupItemByName(coreData, heldItemInputValue) : null;
@@ -1618,7 +1748,8 @@ function renderReplacementPreview() {
     createDetailLine('Experience', String(blueprint.exp)),
     createDetailLine('Shiny', shinyLabel),
     createDetailLine('Held Item', heldItemLabel),
-    createDetailLine('Abilities', abilityNames),
+    createDetailLine('Ability', selectedAbility?.resolvedName || 'None'),
+    createDetailLine('Ability Pool', abilityNames),
     createDetailLine('Moves', moveNames),
     createDetailLine('Stats', `HP ${blueprint.stats.maxHp} | Atk ${blueprint.stats.attack} | Def ${blueprint.stats.defense} | Spe ${blueprint.stats.speed} | SpA ${blueprint.stats.specialAttack} | SpD ${blueprint.stats.specialDefense}`),
     createDetailLine('Owner', `${workingSave.metadata.name || '-'} / ${workingSave.metadata.trainedId}`)
@@ -1848,6 +1979,7 @@ async function handleSaveUpload(event) {
     selectedItemSlotIndex = 0;
     clearDeletedPokemonUndo();
     resetPokemonReplacementEditor();
+    hydrateAbilityEditorFromSelectedSlot();
     hydrateMoveEditorFromSelectedSlot();
     hydratePokemonItemEditorFromSelectedSlot();
     hydrateItemEditorFromSelectedSlot();
@@ -1860,6 +1992,7 @@ async function handleSaveUpload(event) {
     selectedItemSlotIndex = 0;
     clearDeletedPokemonUndo();
     resetPokemonReplacementEditor();
+    hydrateAbilityEditorFromSelectedSlot();
     hydrateMoveEditorFromSelectedSlot();
     hydratePokemonItemEditorFromSelectedSlot();
     hydrateItemEditorFromSelectedSlot();
@@ -1893,6 +2026,7 @@ function handleDeletePokemon() {
       selectedBoxNumber = target.boxNumber;
     }
     resetPokemonReplacementEditor();
+    hydrateAbilityEditorFromSelectedSlot();
     hydrateMoveEditorFromSelectedSlot();
     hydratePokemonItemEditorFromSelectedSlot();
     renderAll();
@@ -1922,6 +2056,7 @@ function handleRestoreDeletedPokemon() {
     }
     lastDeletedPokemon = null;
     resetPokemonReplacementEditor();
+    hydrateAbilityEditorFromSelectedSlot();
     hydrateMoveEditorFromSelectedSlot();
     hydratePokemonItemEditorFromSelectedSlot();
     renderAll();
@@ -1947,6 +2082,7 @@ function handleApplyChanges() {
 
   try {
     const { itemId: heldItemId, item: heldItem } = resolveSelectedPokemonHeldItem();
+    const selectedAbilitySlotKey = resolveSelectedAbilitySlotKey();
 
     if (speciesInput) {
       const mon = lookupSpeciesByName(coreData, speciesInput);
@@ -1955,14 +2091,32 @@ function handleApplyChanges() {
       }
 
       if (selectedTarget.kind === 'party') {
-        applyPartySpeciesChange(workingSave, selectedTarget.slotIndex, mon.ID, coreData, heldItemId, elements.shinyInput.checked);
+        applyPartySpeciesChange(
+          workingSave,
+          selectedTarget.slotIndex,
+          mon.ID,
+          coreData,
+          heldItemId,
+          elements.shinyInput.checked,
+          selectedAbilitySlotKey
+        );
       } else {
-        applyBoxSpeciesChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, mon.ID, coreData, heldItemId, elements.shinyInput.checked);
+        applyBoxSpeciesChange(
+          workingSave,
+          selectedTarget.boxNumber,
+          selectedTarget.slotIndex,
+          mon.ID,
+          coreData,
+          heldItemId,
+          elements.shinyInput.checked,
+          selectedAbilitySlotKey
+        );
         selectedBoxNumber = selectedTarget.boxNumber;
       }
 
       clearDeletedPokemonUndo();
       resetPokemonReplacementEditor();
+      hydrateAbilityEditorFromSelectedSlot();
       hydrateMoveEditorFromSelectedSlot();
       hydratePokemonItemEditorFromSelectedSlot();
       renderAll();
@@ -1982,12 +2136,14 @@ function handleApplyChanges() {
     if (selectedTarget.kind === 'party') {
       applyPartyHeldItemChange(workingSave, selectedTarget.slotIndex, heldItemId, coreData);
       applyPartyMoveChange(workingSave, selectedTarget.slotIndex, selection.enteredMoveIds, coreData);
+      applyPartyAbilityChange(workingSave, selectedTarget.slotIndex, selectedAbilitySlotKey, coreData);
       if (currentSlot.shiny !== elements.shinyInput.checked) {
         applyPartyShinyChange(workingSave, selectedTarget.slotIndex, elements.shinyInput.checked, coreData);
       }
     } else {
       applyBoxHeldItemChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, heldItemId, coreData);
       applyBoxMoveChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, selection.enteredMoveIds, coreData);
+      applyBoxAbilityChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, selectedAbilitySlotKey, coreData);
       if (currentSlot.shiny !== elements.shinyInput.checked) {
         applyBoxShinyChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, elements.shinyInput.checked, coreData);
       }
@@ -1995,6 +2151,7 @@ function handleApplyChanges() {
     }
 
     clearDeletedPokemonUndo();
+    hydrateAbilityEditorFromSelectedSlot();
     hydrateMoveEditorFromSelectedSlot();
     hydratePokemonItemEditorFromSelectedSlot();
     renderAll();
@@ -2068,6 +2225,7 @@ async function start() {
     coreData = await loadCoreData();
     renderAll();
     const restored = await restorePersistedSave();
+    hydrateAbilityEditorFromSelectedSlot();
     hydrateMoveEditorFromSelectedSlot();
     hydratePokemonItemEditorFromSelectedSlot();
     hydrateItemEditorFromSelectedSlot();
@@ -2137,6 +2295,11 @@ elements.speciesNameInput.addEventListener('input', () => {
   renderSpeciesSuggestions(elements.speciesNameInput.value);
 });
 elements.shinyInput.addEventListener('change', () => {
+  renderReplacementPreview();
+  syncControls();
+});
+elements.abilitySelect.addEventListener('change', () => {
+  preferredAbilitySlotKey = elements.abilitySelect.value;
   renderReplacementPreview();
   syncControls();
 });
