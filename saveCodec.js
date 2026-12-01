@@ -121,6 +121,10 @@ const HIDDEN_ABILITY_IV_MASK = 0x80000000;
 const NON_HIDDEN_ABILITY_IV_MASK = 0x7FFFFFFF;
 const SPEED_IV_SHIFT = 15;
 const SPEED_IV_MASK = 0x1F << SPEED_IV_SHIFT;
+const IMPORT_NATURE_IDS = {
+  timid: 10,
+  jolly: 13
+};
 const NATURE_NAMES = [
   'Hardy', 'Lonely', 'Brave', 'Adamant', 'Naughty',
   'Bold', 'Docile', 'Relaxed', 'Impish', 'Lax',
@@ -919,6 +923,13 @@ function buildRetargetedNaturePersonality(currentPersonality, trainerId, targetN
   throw new Error('Unable to update this Pokemon\'s nature.');
 }
 
+// Selects Timid for special attackers and Jolly for physical attackers or ties.
+function getImportedPokemonNatureId(mon) {
+  const attack = Number(mon?.stats?.[1]) || 0;
+  const specialAttack = Number(mon?.stats?.[4]) || 0;
+  return specialAttack > attack ? IMPORT_NATURE_IDS.timid : IMPORT_NATURE_IDS.jolly;
+}
+
 // Returns the Generation III nature multiplier for one non-HP stat index.
 function getNatureMultiplier(natureId, statIndex) {
   const increasedStat = Math.floor(natureId / 5);
@@ -1478,9 +1489,25 @@ export function applyBoxSpeciesBatchChange(state, boxNumber, startSlotIndex, spe
   }
 
   // Build every entry before writing any buffer so a generation error leaves the save untouched.
-  const entries = speciesIds.map((speciesId, offset) =>
-    buildBoxEntry(speciesId, boxNumber, startSlotIndex + offset, state, coreData, 0, shiny)
-  );
+  const entries = speciesIds.map((speciesId, offset) => {
+    const mon = coreData.species?.[speciesId];
+    const entryBytes = buildBoxEntry(
+      speciesId,
+      boxNumber,
+      startSlotIndex + offset,
+      state,
+      coreData,
+      0,
+      shiny
+    );
+    const personality = buildRetargetedNaturePersonality(
+      readUint32LE(entryBytes, 0x00),
+      state.metadata.trainedId,
+      getImportedPokemonNatureId(mon)
+    );
+    writeUint32LE(entryBytes, 0x00, personality);
+    return entryBytes;
+  });
 
   entries.forEach((entryBytes, offset) => {
     const { storageKey, entryOffset } = getBoxSlotLocation(boxNumber, startSlotIndex + offset);
