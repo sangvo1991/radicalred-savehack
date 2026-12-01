@@ -11,19 +11,22 @@ import {
   buildPokemonBlueprint,
   resolveAbilityPool,
   resolveEffectiveSpecies,
-  resolveEffectiveSpeciesId
+  resolveEffectiveSpeciesId,
+  resolveTrickRoomNature
 } from './pokemonLogic.js';
 import {
   applyBoxAbilityChange,
   applyBoxMoveChange,
   applyBoxHeldItemChange,
   applyBoxShinyChange,
+  applyBoxTrickRoomChange,
   applyPcItemChange,
   applyBoxSpeciesChange,
   applyPartyAbilityChange,
   applyPartyMoveChange,
   applyPartyHeldItemChange,
   applyPartyShinyChange,
+  applyPartyTrickRoomChange,
   applyPartySpeciesChange,
   applyBoxSpeciesBatchChange,
   deletePartyPokemon,
@@ -65,6 +68,8 @@ const elements = {
   selectedTargetLabel: document.getElementById('selectedTargetLabel'),
   selectedCurrentPokemon: document.getElementById('selectedCurrentPokemon'),
   shinyInput: document.getElementById('shinyInput'),
+  trickRoomField: document.getElementById('trickRoomField'),
+  trickRoomInput: document.getElementById('trickRoomInput'),
   abilitySelect: document.getElementById('abilitySelect'),
   pokemonItemNameInput: document.getElementById('pokemonItemNameInput'),
   pokemonItemSuggestionList: document.getElementById('pokemonItemSuggestionList'),
@@ -1377,11 +1382,21 @@ function hydratePokemonItemEditorFromSelectedSlot() {
   hideItemSuggestions('pokemon');
 }
 
+// Syncs the Trick Room toggle from the selected Pokemon and active save mode.
+function hydrateTrickRoomEditorFromSelectedSlot() {
+  const hardcore = Boolean(workingSave?.metadata?.hardmode);
+  const slot = getSelectedSlot();
+  elements.trickRoomInput.disabled = !hardcore;
+  elements.trickRoomField.classList.toggle('disabled', !hardcore);
+  elements.trickRoomInput.checked = Boolean(hardcore && slot?.present && slot.speedIv === 0);
+}
+
 // Clears replacement-only inputs when the user targets a different Pokemon slot.
 function resetPokemonReplacementEditor() {
   elements.speciesNameInput.value = '';
   const slot = getSelectedSlot();
   elements.shinyInput.checked = Boolean(slot?.present && slot.shiny);
+  hydrateTrickRoomEditorFromSelectedSlot();
   hideSpeciesSuggestions();
 }
 
@@ -1699,6 +1714,8 @@ function renderCurrentSlotDetail() {
     createDetailLine('Species', slot.present ? getEffectiveSpeciesName(slot.speciesId, slot.heldItemId) : 'Empty'),
     createDetailLine('Trainer', slot.present ? `${slot.trainerName || '-'} / ${slot.trainerId}` : '-'),
     createDetailLine('Level', slot.present ? String(slot.level) : '-'),
+    createDetailLine('Nature', slot.present ? slot.natureName : '-'),
+    createDetailLine('Speed IV', slot.present ? String(slot.speedIv) : '-'),
     createDetailLine('Held Item', slot.present && slot.heldItemId ? getItemName(slot.heldItemId) : 'None'),
     createDetailLine('Current Ability', slot.present ? formatCurrentSlotAbilityName(slot) : 'None'),
     createDetailLine('Ability Pool', formatSlotAbilityNames(slot)),
@@ -1789,8 +1806,17 @@ function renderReplacementPreview() {
 
   elements.replacementPreview.className = 'detail-body';
   const heldItemSelection = resolvePokemonEditorHeldItem(getSelectedSlot());
-  const blueprint = buildPokemonBlueprint(mon, workingSave.metadata, coreData, 5, heldItemSelection.itemId);
+  const trickRoomEnabled = Boolean(workingSave.metadata.hardmode && elements.trickRoomInput.checked);
+  const blueprint = buildPokemonBlueprint(
+    mon,
+    workingSave.metadata,
+    coreData,
+    5,
+    heldItemSelection.itemId,
+    trickRoomEnabled
+  );
   const effectiveMon = blueprint.mon;
+  const trickRoomNature = resolveTrickRoomNature(effectiveMon);
   const selectedAbility = findAbilityOption(blueprint.abilityPool, resolveSelectedAbilitySlotKey());
   const abilityNames = blueprint.abilityPool.length
     ? blueprint.abilityPool.map(formatAbilityOptionLabel).join(', ')
@@ -1813,6 +1839,8 @@ function renderReplacementPreview() {
     createDetailLine('Shiny', shinyLabel),
     createDetailLine('Held Item', heldItemLabel),
     createDetailLine('Ability', selectedAbility?.resolvedName || 'None'),
+    createDetailLine('Nature', trickRoomEnabled ? trickRoomNature.name : 'Hardy'),
+    createDetailLine('Speed IV', trickRoomEnabled ? '0' : '31'),
     createDetailLine('Ability Pool', abilityNames),
     createDetailLine('Moves', moveNames),
     createDetailLine('Stats', `HP ${blueprint.stats.maxHp} | Atk ${blueprint.stats.attack} | Def ${blueprint.stats.defense} | Spe ${blueprint.stats.speed} | SpA ${blueprint.stats.specialAttack} | SpD ${blueprint.stats.specialDefense}`),
@@ -2010,6 +2038,9 @@ function syncControls() {
     : (workingSave ? 'Empty' : '-');
   elements.selectedItemTargetLabel.textContent = workingSave ? formatItemTargetLabel(selectedItemSlotIndex) : 'No item slot selected';
   elements.selectedCurrentItem.textContent = selectedItemSlot?.present ? getItemName(selectedItemSlot.itemId) : (workingSave ? 'Empty' : '-');
+  const hardcore = Boolean(workingSave?.metadata?.hardmode);
+  elements.trickRoomInput.disabled = !hardcore;
+  elements.trickRoomField.classList.toggle('disabled', !hardcore);
 }
 
 // Re-renders every view that depends on the working save or selected slot.
@@ -2149,6 +2180,7 @@ function handleApplyChanges() {
   try {
     const { itemId: heldItemId, item: heldItem } = resolveSelectedPokemonHeldItem();
     const selectedAbilitySlotKey = resolveSelectedAbilitySlotKey();
+    const trickRoomEnabled = Boolean(workingSave.metadata.hardmode && elements.trickRoomInput.checked);
 
     if (speciesInput) {
       const mon = lookupSpeciesByName(coreData, speciesInput);
@@ -2164,7 +2196,8 @@ function handleApplyChanges() {
           coreData,
           heldItemId,
           elements.shinyInput.checked,
-          selectedAbilitySlotKey
+          selectedAbilitySlotKey,
+          trickRoomEnabled
         );
       } else {
         applyBoxSpeciesChange(
@@ -2175,7 +2208,8 @@ function handleApplyChanges() {
           coreData,
           heldItemId,
           elements.shinyInput.checked,
-          selectedAbilitySlotKey
+          selectedAbilitySlotKey,
+          trickRoomEnabled
         );
         selectedBoxNumber = selectedTarget.boxNumber;
       }
@@ -2203,6 +2237,9 @@ function handleApplyChanges() {
       applyPartyHeldItemChange(workingSave, selectedTarget.slotIndex, heldItemId, coreData);
       applyPartyMoveChange(workingSave, selectedTarget.slotIndex, selection.enteredMoveIds, coreData);
       applyPartyAbilityChange(workingSave, selectedTarget.slotIndex, selectedAbilitySlotKey, coreData);
+      if (workingSave.metadata.hardmode) {
+        applyPartyTrickRoomChange(workingSave, selectedTarget.slotIndex, trickRoomEnabled, coreData);
+      }
       if (currentSlot.shiny !== elements.shinyInput.checked) {
         applyPartyShinyChange(workingSave, selectedTarget.slotIndex, elements.shinyInput.checked, coreData);
       }
@@ -2210,6 +2247,9 @@ function handleApplyChanges() {
       applyBoxHeldItemChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, heldItemId, coreData);
       applyBoxMoveChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, selection.enteredMoveIds, coreData);
       applyBoxAbilityChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, selectedAbilitySlotKey, coreData);
+      if (workingSave.metadata.hardmode) {
+        applyBoxTrickRoomChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, trickRoomEnabled, coreData);
+      }
       if (currentSlot.shiny !== elements.shinyInput.checked) {
         applyBoxShinyChange(workingSave, selectedTarget.boxNumber, selectedTarget.slotIndex, elements.shinyInput.checked, coreData);
       }
@@ -2361,6 +2401,10 @@ elements.speciesNameInput.addEventListener('input', () => {
   renderSpeciesSuggestions(elements.speciesNameInput.value);
 });
 elements.shinyInput.addEventListener('change', () => {
+  renderReplacementPreview();
+  syncControls();
+});
+elements.trickRoomInput.addEventListener('change', () => {
   renderReplacementPreview();
   syncControls();
 });

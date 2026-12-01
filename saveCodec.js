@@ -3,7 +3,8 @@ import {
   buildPokemonBlueprint,
   estimateLevelFromExperience,
   getMaxMovePp,
-  resolveEffectiveSpecies
+  resolveEffectiveSpecies,
+  resolveTrickRoomNature
 } from './pokemonLogic.js';
 
 const NAME_OFFSET = 0x000;
@@ -50,6 +51,7 @@ const PARTY_POKEMON_HELD_ITEM_OFFSET = 0x22;
 const PARTY_POKEMON_EXP_OFFSET = 0x24;
 const PARTY_POKEMON_MOVES_OFFSET = 0x2C;
 const PARTY_POKEMON_PP_OFFSET = 0x34;
+const PARTY_POKEMON_EVS_OFFSET = 0x38;
 const PARTY_POKEMON_IVS_OFFSET = 0x48;
 const PARTY_POKEMON_LEVEL_OFFSET = 0x54;
 const PARTY_POKEMON_CURRENT_HP_OFFSET = 0x56;
@@ -117,6 +119,15 @@ const DEFAULT_POKEBALL_ID = 0x03;
 const ALL_31_IVS_BITFIELD = 0x3FFFFFFF;
 const HIDDEN_ABILITY_IV_MASK = 0x80000000;
 const NON_HIDDEN_ABILITY_IV_MASK = 0x7FFFFFFF;
+const SPEED_IV_SHIFT = 15;
+const SPEED_IV_MASK = 0x1F << SPEED_IV_SHIFT;
+const NATURE_NAMES = [
+  'Hardy', 'Lonely', 'Brave', 'Adamant', 'Naughty',
+  'Bold', 'Docile', 'Relaxed', 'Impish', 'Lax',
+  'Timid', 'Hasty', 'Serious', 'Jolly', 'Naive',
+  'Modest', 'Mild', 'Quiet', 'Bashful', 'Rash',
+  'Calm', 'Gentle', 'Sassy', 'Careful', 'Quirky'
+];
 const PARTY_TEMPLATE_HEX = 'f37706ef909346ffc4dde6d5d7dcddff2c220202c2ffffffffffff000000000099018b00dd0000000065030011015d009c0000000a190523000000000000000000000000009d0502ffffff3f000000000000000005ff19001a00100010000e0010001100';
 
 // Converts a compact hex template into mutable bytes for fallback party entry creation.
@@ -209,6 +220,16 @@ function applyHiddenAbilityFlag(ivsValue, abilitySlotKey) {
   return normalizedAbilitySlotKey === 'hidden'
     ? ((ivsValue | HIDDEN_ABILITY_IV_MASK) >>> 0)
     : ((ivsValue & NON_HIDDEN_ABILITY_IV_MASK) >>> 0);
+}
+
+// Reads or replaces the five-bit Speed IV while preserving every other IV and RR flag bit.
+function getSpeedIv(ivsValue) {
+  return ((ivsValue >>> SPEED_IV_SHIFT) & 0x1F) >>> 0;
+}
+
+function applySpeedIv(ivsValue, speedIv) {
+  const normalizedSpeedIv = Math.min(31, Math.max(0, Number(speedIv) || 0));
+  return (((ivsValue & ~SPEED_IV_MASK) | (normalizedSpeedIv << SPEED_IV_SHIFT)) >>> 0);
 }
 
 // Decodes one save-format string using the same terminators as the live parser.
@@ -640,6 +661,9 @@ function parsePartySlot(saveBlock1, slotIndex, coreData) {
     shiny: present && isShinyPersonality(personality, trainerId),
     personality,
     ivsValue,
+    natureId: personality % 25,
+    natureName: NATURE_NAMES[personality % 25],
+    speedIv: getSpeedIv(ivsValue),
     abilitySlotKey: present ? getStoredAbilitySlotKey(personality, ivsValue) : 'primary',
     level: present ? rawBytes[PARTY_POKEMON_LEVEL_OFFSET] : 0,
     exp: present ? readUint32LE(rawBytes, PARTY_POKEMON_EXP_OFFSET) : 0,
@@ -699,6 +723,9 @@ function parseBoxSlot(state, boxNumber, slotIndex, coreData) {
     shiny: present && isShinyPersonality(personality, trainerId),
     personality,
     ivsValue,
+    natureId: personality % 25,
+    natureName: NATURE_NAMES[personality % 25],
+    speedIv: getSpeedIv(ivsValue),
     abilitySlotKey: present ? getStoredAbilitySlotKey(personality, ivsValue) : 'primary',
     level: present && mon ? estimateLevelFromExperience(mon, exp, coreData) : 0,
     exp,
@@ -866,6 +893,96 @@ function buildRetargetedAbilityPersonality(currentPersonality, trainerId, abilit
   throw new Error('Unable to update this Pokemon\'s ability slot.');
 }
 
+// Retargets nature while preserving the stored normal-ability parity and shiny status.
+function buildRetargetedNaturePersonality(currentPersonality, trainerId, targetNature) {
+  const currentValue = currentPersonality >>> 0;
+  const normalizedNature = Math.min(24, Math.max(0, Number(targetNature) || 0));
+  if (currentValue % 25 === normalizedNature) {
+    return currentValue;
+  }
+
+  const targetAbilityBit = currentValue & 0x01;
+  const trainerXor = ((trainerId & 0xFFFF) ^ (trainerId >>> 16)) & 0xFFFF;
+  const shouldBeShiny = isShinyPersonality(currentValue, trainerId);
+  const personalityXorValues = shouldBeShiny ? [0, 1, 2, 3, 4, 5, 6, 7] : [8];
+
+  for (let low = targetAbilityBit; low <= 0xFFFF; low += 2) {
+    for (const personalityXor of personalityXorValues) {
+      const high = (trainerXor ^ low ^ personalityXor) & 0xFFFF;
+      const personality = ((((high << 16) >>> 0) | low) >>> 0);
+      if (personality !== 0 && personality % 25 === normalizedNature) {
+        return personality;
+      }
+    }
+  }
+
+  throw new Error('Unable to update this Pokemon\'s nature.');
+}
+
+// Returns the Generation III nature multiplier for one non-HP stat index.
+function getNatureMultiplier(natureId, statIndex) {
+  const increasedStat = Math.floor(natureId / 5);
+  const decreasedStat = natureId % 5;
+  if (increasedStat === decreasedStat) {
+    return 1;
+  }
+  if (statIndex === increasedStat) {
+    return 1.1;
+  }
+  if (statIndex === decreasedStat) {
+    return 0.9;
+  }
+  return 1;
+}
+
+// Recalculates party battle stats after nature or Speed IV changes.
+function refreshPartyBattleStats(entryBytes, mon, level) {
+  if (!mon?.stats || !level) {
+    return;
+  }
+
+  const ivsValue = readUint32LE(entryBytes, PARTY_POKEMON_IVS_OFFSET);
+  const natureId = readUint32LE(entryBytes, 0x00) % 25;
+  const baseStats = [mon.stats[1], mon.stats[2], mon.stats[3], mon.stats[4], mon.stats[5]];
+  const statOffsets = [
+    PARTY_POKEMON_ATTACK_OFFSET,
+    PARTY_POKEMON_DEFENSE_OFFSET,
+    PARTY_POKEMON_SPEED_OFFSET,
+    PARTY_POKEMON_SP_ATTACK_OFFSET,
+    PARTY_POKEMON_SP_DEFENSE_OFFSET
+  ];
+  const ivShifts = [5, 10, 15, 20, 25];
+  const evOffsets = [1, 2, 3, 4, 5];
+
+  baseStats.forEach((baseStat, statIndex) => {
+    const iv = (ivsValue >>> ivShifts[statIndex]) & 0x1F;
+    const ev = entryBytes[PARTY_POKEMON_EVS_OFFSET + evOffsets[statIndex]] || 0;
+    const neutralStat = Math.floor(((2 * baseStat + iv + Math.floor(ev / 4)) * level) / 100) + 5;
+    const stat = Math.floor(neutralStat * getNatureMultiplier(natureId, statIndex));
+    writeUint16LE(entryBytes, statOffsets[statIndex], stat);
+  });
+}
+
+// Applies the Hardcore-only Trick Room preset or restores the normal 31 Speed IV.
+function applyStoredTrickRoomSelection(entryBytes, ivsOffset, trainerId, enabled, mon = null, level = 0) {
+  const currentIvsValue = readUint32LE(entryBytes, ivsOffset);
+  writeUint32LE(entryBytes, ivsOffset, applySpeedIv(currentIvsValue, enabled ? 0 : 31));
+
+  if (enabled) {
+    const nature = resolveTrickRoomNature(mon);
+    const personality = buildRetargetedNaturePersonality(
+      readUint32LE(entryBytes, 0x00),
+      trainerId,
+      nature.id
+    );
+    writeUint32LE(entryBytes, 0x00, personality);
+  }
+
+  if (ivsOffset === PARTY_POKEMON_IVS_OFFSET) {
+    refreshPartyBattleStats(entryBytes, mon, level);
+  }
+}
+
 // Applies one requested ability slot to a stored entry without disturbing unrelated save fields.
 function applyStoredAbilitySelection(entryBytes, ivsOffset, trainerId, abilitySlotKey) {
   const normalizedAbilitySlotKey = normalizeAbilitySlotKey(abilitySlotKey);
@@ -944,24 +1061,31 @@ function buildMetInfo(level, playerGender) {
 }
 
 // Creates one fully populated party record from a target species and the save's trainer metadata.
-function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary') {
+function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary', trickRoom = false) {
   const mon = coreData.species[speciesId];
   if (!mon) {
     throw new Error(`Unknown species id ${speciesId}.`);
   }
 
-  const blueprint = buildPokemonBlueprint(mon, state.metadata, coreData, 5, heldItemId);
+  const blueprint = buildPokemonBlueprint(mon, state.metadata, coreData, 5, heldItemId, trickRoom);
   const donorBytes = state.partySlots[slotIndex]?.present
     ? state.partySlots[slotIndex].rawBytes
     : findPartyDonorBytes(state);
   const entryBytes = new Uint8Array(donorBytes);
-  const personality = buildPersonalityValue(
+  let personality = buildPersonalityValue(
     state.metadata.trainedId,
     speciesId,
     slotIndex + 1,
     shiny,
     abilitySlotKey
   );
+  if (trickRoom) {
+    personality = buildRetargetedNaturePersonality(
+      personality,
+      state.metadata.trainedId,
+      resolveTrickRoomNature(blueprint.mon).id
+    );
+  }
 
   writeUint32LE(entryBytes, 0x00, personality);
   writeUint32LE(entryBytes, 0x04, state.metadata.trainedId);
@@ -987,10 +1111,11 @@ function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, 
     entryBytes[PARTY_POKEMON_PP_OFFSET + moveIndex] = blueprint.pp[moveIndex];
   });
 
+  entryBytes.subarray(PARTY_POKEMON_EVS_OFFSET, PARTY_POKEMON_EVS_OFFSET + 6).fill(0);
   writeUint32LE(
     entryBytes,
     PARTY_POKEMON_IVS_OFFSET,
-    applyHiddenAbilityFlag(ALL_31_IVS_BITFIELD, abilitySlotKey)
+    applySpeedIv(applyHiddenAbilityFlag(ALL_31_IVS_BITFIELD, abilitySlotKey), trickRoom ? 0 : 31)
   );
   entryBytes.subarray(0x4C, 0x54).fill(0);
   entryBytes[PARTY_POKEMON_LEVEL_OFFSET] = blueprint.level;
@@ -1002,29 +1127,37 @@ function buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId = 0, 
   writeUint16LE(entryBytes, PARTY_POKEMON_SPEED_OFFSET, blueprint.stats.speed);
   writeUint16LE(entryBytes, PARTY_POKEMON_SP_ATTACK_OFFSET, blueprint.stats.specialAttack);
   writeUint16LE(entryBytes, PARTY_POKEMON_SP_DEFENSE_OFFSET, blueprint.stats.specialDefense);
+  refreshPartyBattleStats(entryBytes, blueprint.mon, blueprint.level);
 
   return entryBytes;
 }
 
 // Creates one fully populated boxed entry using RR's 58-byte compressed box format.
-function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary') {
+function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary', trickRoom = false) {
   const mon = coreData.species[speciesId];
   if (!mon) {
     throw new Error(`Unknown species id ${speciesId}.`);
   }
 
-  const blueprint = buildPokemonBlueprint(mon, state.metadata, coreData, 5, heldItemId);
+  const blueprint = buildPokemonBlueprint(mon, state.metadata, coreData, 5, heldItemId, trickRoom);
   const existingSlot = state.boxes[boxNumber - 1]?.slots?.[slotIndex];
   const donorBytes = existingSlot?.present ? existingSlot.rawBytes : findBoxDonorBytes(state, slotIndex);
   const donorLanguage = donorBytes[POKEMON_LANGUAGE_OFFSET];
   const donorMetLocation = donorBytes[BOX_POKEMON_MET_LOCATION_OFFSET];
-  const personality = buildPersonalityValue(
+  let personality = buildPersonalityValue(
     state.metadata.trainedId,
     speciesId,
     ((boxNumber - 1) * BOX_CAPACITY) + slotIndex + 1,
     shiny,
     abilitySlotKey
   );
+  if (trickRoom) {
+    personality = buildRetargetedNaturePersonality(
+      personality,
+      state.metadata.trainedId,
+      resolveTrickRoomNature(blueprint.mon).id
+    );
+  }
   const entryBytes = new Uint8Array(BOX_POKEMON_SIZE);
 
   writeUint32LE(entryBytes, 0x00, personality);
@@ -1061,7 +1194,7 @@ function buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldIte
   writeUint32LE(
     entryBytes,
     BOX_POKEMON_IVS_OFFSET,
-    applyHiddenAbilityFlag(ALL_31_IVS_BITFIELD, abilitySlotKey)
+    applySpeedIv(applyHiddenAbilityFlag(ALL_31_IVS_BITFIELD, abilitySlotKey), trickRoom ? 0 : 31)
   );
 
   return entryBytes;
@@ -1214,6 +1347,56 @@ export function applyBoxAbilityChange(state, boxNumber, slotIndex, abilitySlotKe
   hydrateSaveState(state, coreData);
 }
 
+// Applies or removes the Trick Room preset for an existing party Pokemon.
+export function applyPartyTrickRoomChange(state, slotIndex, enabled, coreData) {
+  const slot = state.partySlots?.[slotIndex];
+  if (!slot?.present) {
+    throw new Error('Only existing Pokemon can use the Trick Room preset.');
+  }
+  if (!state.metadata?.hardmode) {
+    throw new Error('Trick Room editing is available only for Hardcore saves.');
+  }
+
+  const entryOffset = PARTY_POKEMON_SAVE_BLOCK1_OFFSET + slotIndex * PARTY_POKEMON_SIZE;
+  const entryBytes = state.saveBlock1.subarray(entryOffset, entryOffset + PARTY_POKEMON_SIZE);
+  const mon = resolveEffectiveSpecies(slot.speciesId, slot.heldItemId, coreData)
+    || coreData.species?.[slot.speciesId];
+  applyStoredTrickRoomSelection(
+    entryBytes,
+    PARTY_POKEMON_IVS_OFFSET,
+    slot.trainerId,
+    Boolean(enabled),
+    mon,
+    slot.level
+  );
+  hydrateSaveState(state, coreData);
+}
+
+// Applies or removes the Trick Room preset for an existing boxed Pokemon.
+export function applyBoxTrickRoomChange(state, boxNumber, slotIndex, enabled, coreData) {
+  const slot = state.boxes?.[boxNumber - 1]?.slots?.[slotIndex];
+  if (!slot?.present) {
+    throw new Error('Only existing Pokemon can use the Trick Room preset.');
+  }
+  if (!state.metadata?.hardmode) {
+    throw new Error('Trick Room editing is available only for Hardcore saves.');
+  }
+
+  const { storageKey, entryOffset } = getBoxSlotLocation(boxNumber, slotIndex);
+  const entryBytes = getStateBuffer(state, storageKey).subarray(entryOffset, entryOffset + BOX_POKEMON_SIZE);
+  const mon = resolveEffectiveSpecies(slot.speciesId, slot.heldItemId, coreData)
+    || coreData.species?.[slot.speciesId];
+  applyStoredTrickRoomSelection(
+    entryBytes,
+    BOX_POKEMON_IVS_OFFSET,
+    slot.trainerId,
+    Boolean(enabled),
+    mon,
+    slot.level
+  );
+  hydrateSaveState(state, coreData);
+}
+
 // Applies one edited move list to a selected party slot and refreshes derived state.
 export function applyPartyMoveChange(state, slotIndex, moveIds, coreData) {
   const slot = state.partySlots?.[slotIndex];
@@ -1246,8 +1429,11 @@ export function applyBoxMoveChange(state, boxNumber, slotIndex, moveIds, coreDat
 }
 
 // Applies one species replacement to a selected party slot and refreshes derived state.
-export function applyPartySpeciesChange(state, slotIndex, speciesId, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary') {
-  const entryBytes = buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId, shiny, abilitySlotKey);
+export function applyPartySpeciesChange(state, slotIndex, speciesId, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary', trickRoom = false) {
+  if (trickRoom && !state.metadata?.hardmode) {
+    throw new Error('Trick Room editing is available only for Hardcore saves.');
+  }
+  const entryBytes = buildPartyEntry(speciesId, slotIndex, state, coreData, heldItemId, shiny, abilitySlotKey, trickRoom);
   const entryOffset = PARTY_POKEMON_SAVE_BLOCK1_OFFSET + slotIndex * PARTY_POKEMON_SIZE;
   state.saveBlock1.set(entryBytes, entryOffset);
   state.saveBlock1[PARTY_COUNT_SAVE_BLOCK1_OFFSET] = Math.max(state.saveBlock1[PARTY_COUNT_SAVE_BLOCK1_OFFSET] || 0, slotIndex + 1);
@@ -1255,10 +1441,13 @@ export function applyPartySpeciesChange(state, slotIndex, speciesId, coreData, h
 }
 
 // Applies one species replacement to a selected box slot and refreshes derived state.
-export function applyBoxSpeciesChange(state, boxNumber, slotIndex, speciesId, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary') {
+export function applyBoxSpeciesChange(state, boxNumber, slotIndex, speciesId, coreData, heldItemId = 0, shiny = false, abilitySlotKey = 'primary', trickRoom = false) {
+  if (trickRoom && !state.metadata?.hardmode) {
+    throw new Error('Trick Room editing is available only for Hardcore saves.');
+  }
   const { storageKey, entryOffset } = getBoxSlotLocation(boxNumber, slotIndex);
   const buffer = getStateBuffer(state, storageKey);
-  const entryBytes = buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldItemId, shiny, abilitySlotKey);
+  const entryBytes = buildBoxEntry(speciesId, boxNumber, slotIndex, state, coreData, heldItemId, shiny, abilitySlotKey, trickRoom);
   buffer.set(entryBytes, entryOffset);
   hydrateSaveState(state, coreData);
 }

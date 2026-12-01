@@ -925,6 +925,11 @@ button,
   margin: 0;
 }
 
+.toggle-field.disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
 .editor-actions {
   flex-wrap: wrap;
 }

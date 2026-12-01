@@ -4,6 +4,11 @@ const hardcoreStateCache = new WeakMap();
 const preEvolutionLookupCache = new WeakMap();
 const heldItemFormStateCache = new WeakMap();
 
+const TRICK_ROOM_NATURES = {
+  physical: { id: 2, name: 'Brave', focus: 'Physical Attack' },
+  special: { id: 17, name: 'Quiet', focus: 'Special Attack' }
+};
+
 const ITEM_FORM_FAMILY_SPECS = [
   {
     defaultSpeciesKey: 'Arceus',
@@ -161,6 +166,18 @@ export function resolveEffectiveSpeciesId(monOrSpeciesId, heldItemId, coreData) 
 export function resolveEffectiveSpecies(monOrSpeciesId, heldItemId, coreData) {
   const effectiveSpeciesId = resolveEffectiveSpeciesId(monOrSpeciesId, heldItemId, coreData);
   return effectiveSpeciesId ? coreData?.species?.[effectiveSpeciesId] || null : null;
+}
+
+// Chooses the Trick Room nature from the effective form's stronger attacking stat.
+// Equal Attack and Special Attack default to Quiet so the result stays deterministic.
+export function resolveTrickRoomNature(monOrSpeciesId, heldItemId = 0, coreData = null) {
+  const mon = coreData
+    ? (resolveEffectiveSpecies(monOrSpeciesId, heldItemId, coreData)
+      || (typeof monOrSpeciesId === 'number' ? coreData.species?.[monOrSpeciesId] : monOrSpeciesId))
+    : monOrSpeciesId;
+  const attack = Number(mon?.stats?.[1]) || 0;
+  const specialAttack = Number(mon?.stats?.[4]) || 0;
+  return attack > specialAttack ? TRICK_ROOM_NATURES.physical : TRICK_ROOM_NATURES.special;
 }
 
 // Returns the display name used elsewhere in the repo, including As One special cases.
@@ -563,38 +580,57 @@ export function estimateLevelFromExperience(mon, exp, coreData) {
   return level;
 }
 
-// Calculates neutral-nature stats for a generated level-5 Pokemon with 31 IVs and 0 EVs.
-export function buildNeutralStatSet(mon, level = 5, heldItemId = 0, coreData = null) {
+// Calculates generated stats, optionally applying a Trick Room nature and zero Speed IV.
+export function buildNeutralStatSet(mon, level = 5, heldItemId = 0, coreData = null, natureId = null, speedIv = 31) {
   const effectiveMon = coreData
     ? (resolveEffectiveSpecies(mon, heldItemId, coreData) || mon)
     : mon;
-  const iv = 31;
   const ev = 0;
   const [hpBase, atkBase, defBase, speBase, spaBase, spdBase] = effectiveMon.stats;
-  const hp = Math.floor(((2 * hpBase + iv + Math.floor(ev / 4)) * level) / 100) + level + 10;
-  const stat = base => Math.floor(((2 * base + iv + Math.floor(ev / 4)) * level) / 100) + 5;
+  const hp = Math.floor(((2 * hpBase + 31 + Math.floor(ev / 4)) * level) / 100) + level + 10;
+  const stat = (base, statIndex, iv = 31) => {
+    const neutral = Math.floor(((2 * base + iv + Math.floor(ev / 4)) * level) / 100) + 5;
+    if (natureId === null) {
+      return neutral;
+    }
+
+    const increasedStat = Math.floor(natureId / 5);
+    const decreasedStat = natureId % 5;
+    const multiplier = increasedStat === decreasedStat
+      ? 1
+      : (statIndex === increasedStat ? 1.1 : (statIndex === decreasedStat ? 0.9 : 1));
+    return Math.floor(neutral * multiplier);
+  };
 
   return {
     maxHp: hp,
-    attack: stat(atkBase),
-    defense: stat(defBase),
-    speed: stat(speBase),
-    specialAttack: stat(spaBase),
-    specialDefense: stat(spdBase)
+    attack: stat(atkBase, 0),
+    defense: stat(defBase, 1),
+    speed: stat(speBase, 2, speedIv),
+    specialAttack: stat(spaBase, 3),
+    specialDefense: stat(spdBase, 4)
   };
 }
 
 // Bundles every generated field the save writer needs for one target species.
-export function buildPokemonBlueprint(mon, saveMetadata, coreData, level = 5, heldItemId = 0) {
+export function buildPokemonBlueprint(mon, saveMetadata, coreData, level = 5, heldItemId = 0, trickRoom = false) {
   const effectiveMon = resolveEffectiveSpecies(mon, heldItemId, coreData) || mon;
   const moveIds = buildDefaultMoveset(mon, saveMetadata, coreData, level, heldItemId);
+  const trickRoomNature = trickRoom ? resolveTrickRoomNature(effectiveMon) : null;
   return {
     mon: effectiveMon,
     level,
     exp: calculateExperienceForLevel(getGrowthRateId(effectiveMon, coreData), level),
     moveIds,
     pp: moveIds.map(moveId => getMaxMovePp(coreData.moves[moveId]?.pp || 0)),
-    stats: buildNeutralStatSet(effectiveMon, level),
+    stats: buildNeutralStatSet(
+      effectiveMon,
+      level,
+      0,
+      null,
+      trickRoomNature?.id ?? null,
+      trickRoom ? 0 : 31
+    ),
     abilityPool: resolveAbilityPool(mon, saveMetadata, coreData, heldItemId)
   };
 }
